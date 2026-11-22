@@ -265,13 +265,23 @@
 
     <div class="card mb-4 p-4">
       <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-        <div>
+        <div class="relative">
           <label class="label" for="fDesde">Desde</label>
           <input id="fDesde" type="date" class="input" />
+          <button type="button" id="btn-cal-fDesde" class="btn-soft !px-2 !py-1 text-xs absolute right-2 top-1/2 -translate-y-1/2 z-10">
+            <svg viewBox="0 0 24 24" class="h-4 w-4 fill-current" aria-hidden="true">
+              <path d="M10 18h4V8a1 1 0 0 0-1-1H7a1 1 0 0 0-1 1v8h4zM7 7h2v2H7V7zM15 7h2v2h-2V7zM12 3v2h6l-2 4h-4l-2-4H5v2h6zm0 4v2h6l-2 4H5l-2-4h6z"/>
+            </svg>
+          </button>
         </div>
-        <div>
+        <div class="relative">
           <label class="label" for="fHasta">Hasta</label>
           <input id="fHasta" type="date" class="input" />
+          <button type="button" id="btn-cal-fHasta" class="btn-soft !px-2 !py-1 text-xs absolute right-2 top-1/2 -translate-y-1/2 z-10">
+            <svg viewBox="0 0 24 24" class="h-4 w-4 fill-current" aria-hidden="true">
+              <path d="M10 18h4V8a1 1 0 0 0-1-1H7a1 1 0 0 0-1 1v8h4zM7 7h2v2H7V7zM15 7h2v2h-2V7zM12 3v2h6l-2 4h-4l-2-4H5v2h6zm0 4v2h6l-2 4H5l-2-4h6z"/>
+            </svg>
+          </button>
         </div>
         <div>
           <label class="label" for="fDocente">Docente</label>
@@ -347,13 +357,23 @@
 
     <div class="card mb-4 p-4">
       <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-        <div>
+        <div class="relative">
           <label class="label" for="pagoDesde">Desde</label>
           <input id="pagoDesde" type="date" class="input" />
+          <button type="button" id="btn-cal-pagoDesde" class="btn-soft !px-2 !py-1 text-xs absolute right-2 top-1/2 -translate-y-1/2 z-10">
+            <svg viewBox="0 0 24 24" class="h-4 w-4 fill-current" aria-hidden="true">
+              <path d="M10 18h4V8a1 1 0 0 0-1-1H7a1 1 0 0 0-1 1v8h4zM7 7h2v2H7V7zM15 7h2v2h-2V7zM12 3v2h6l-2 4h-4l-2-4H5v2h6zm0 4v2h6l-2 4H5l-2-4h6z"/>
+            </svg>
+          </button>
         </div>
-        <div>
+        <div class="relative">
           <label class="label" for="pagoHasta">Hasta</label>
           <input id="pagoHasta" type="date" class="input" />
+          <button type="button" id="btn-cal-pagoHasta" class="btn-soft !px-2 !py-1 text-xs absolute right-2 top-1/2 -translate-y-1/2 z-10">
+            <svg viewBox="0 0 24 24" class="h-4 w-4 fill-current" aria-hidden="true">
+              <path d="M10 18h4V8a1 1 0 0 0-1-1H7a1 1 0 0 0-1 1v8h4zM7 7h2v2H7V7zM15 7h2v2h-2V7zM12 3v2h6l-2 4h-4l-2-4H5v2h6zm0 4v2h6l-2 4H5l-2-4h6z"/>
+            </svg>
+          </button>
         </div>
         <div>
           <label class="label" for="pagoDocente">Docente</label>
@@ -490,9 +510,14 @@
             <input id="evTitulo" class="input" required minlength="3" maxlength="160" placeholder="Ej. Jornada de reforzamiento" />
           </div>
           <div class="grid gap-3 sm:grid-cols-2">
-            <div>
+            <div class="relative">
               <label class="label" for="evFecha">Fecha</label>
               <input id="evFecha" type="date" class="input" required />
+              <button type="button" id="btn-cal-evFecha" class="btn-soft !px-2 !py-1 text-xs absolute right-2 top-1/2 -translate-y-1/2 z-10">
+                <svg viewBox="0 0 24 24" class="h-4 w-4 fill-current" aria-hidden="true">
+                  <path d="M10 18h4V8a1 1 0 0 0-1-1H7a1 1 0 0 0-1 1v8h4zM7 7h2v2H7V7zM15 7h2v2h-2V7zM12 3v2h6l-2 4h-4l-2-4H5v2h6zm0 4v2h6l-2 4H5l-2-4h6z"/>
+                </svg>
+              </button>
             </div>
             <div>
               <label class="label" for="evTolerancia">Tolerancia (min)</label>
@@ -555,13 +580,23 @@
                 <option value="manual">Manual</option>
               </select>
             </div>
-            <div>
+            <div class="relative">
               <label class="label" for="recDesde">Desde</label>
               <input id="recDesde" type="date" class="input" required />
+              <button type="button" id="btn-cal-recDesde" class="btn-soft !px-2 !py-1 text-xs absolute right-2 top-1/2 -translate-y-1/2 z-10">
+                <svg viewBox="0 0 24 24" class="h-4 w-4 fill-current" aria-hidden="true">
+                  <path d="M10 18h4V8a1 1 0 0 0-1-1H7a1 1 0 0 0-1 1v8h4zM7 7h2v2H7V7zM15 7h2v2h-2V7zM12 3v2h6l-2 4h-4l-2-4H5v2h6zm0 4v2h6l-2 4H5l-2-4h6z"/>
+                </svg>
+              </button>
             </div>
-            <div>
+            <div class="relative">
               <label class="label" for="recHasta">Hasta</label>
               <input id="recHasta" type="date" class="input" required />
+              <button type="button" id="btn-cal-recHasta" class="btn-soft !px-2 !py-1 text-xs absolute right-2 top-1/2 -translate-y-1/2 z-10">
+                <svg viewBox="0 0 24 24" class="h-4 w-4 fill-current" aria-hidden="true">
+                  <path d="M10 18h4V8a1 1 0 0 0-1-1H7a1 1 0 0 0-1 1v8h4zM7 7h2v2H7V7zM15 7h2v2h-2V7zM12 3v2h6l-2 4h-4l-2-4H5v2h6zm0 4v2h6l-2 4H5l-2-4h6z"/>
+                </svg>
+              </button>
             </div>
           </div>
           <button class="btn-primary w-full" type="submit">Generar programación</button>
@@ -573,7 +608,14 @@
       <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
         <p class="card-title">Programación registrada</p>
         <div class="flex items-center gap-2">
-          <input id="progDesde" type="date" class="input !w-auto !py-1.5 text-xs" />
+          <div class="relative">
+              <input id="progDesde" type="date" class="input !w-auto !py-1.5 text-xs" />
+              <button type="button" id="btn-cal-progDesde" class="btn-soft !px-1.5 !py-0.5 text-[10px] absolute right-1 top-1/2 -translate-y-1/2 z-10">
+                <svg viewBox="0 0 24 24" class="h-3.5 w-3.5 fill-current" aria-hidden="true">
+                  <path d="M10 18h4V8a1 1 0 0 0-1-1H7a1 1 0 0 0-1 1v8h4zM7 7h2v2H7V7zM15 7h2v2h-2V7zM12 3v2h6l-2 4h-4l-2-4H5v2h6zm0 4v2h6l-2 4H5l-2-4h6z"/>
+                </svg>
+              </button>
+            </div>
           <button id="btnProgCargar" class="btn-soft !px-3 !py-1.5 text-xs">Ver</button>
         </div>
       </div>
@@ -847,6 +889,24 @@
       </p>
       {% set wa_extra = 'w-full' %}
       {% include "partials/whatsapp.html" %}
+    </div>
+  </div>
+</div>
+
+<!-- ==================== MODAL SELECCIÓN DE EVENTO (escaneo) ==================== -->
+<div id="modalSelectorEvento" class="fixed inset-0 z-[80] hidden items-center justify-center bg-slate-900/70 p-3 backdrop-blur-sm">
+  <div class="card max-h-[90vh] w-full max-w-md animate-pop overflow-y-auto p-5">
+    <div class="mb-2 flex items-center justify-between">
+      <h2 class="text-lg font-bold text-slate-900 dark:text-white">Seleccionar evento</h2>
+      <button type="button" class="btn-soft h-9 w-9 !px-0" data-cerrar="modalSelectorEvento">✕</button>
+    </div>
+    <p id="selectorEventoSub" class="mb-3 text-sm font-medium text-slate-500 dark:text-slate-400">
+      Varios bloques están en curso. Elige en cuál registrar el ingreso.
+    </p>
+    <div id="selectorEventoLista" class="max-h-[50vh] space-y-2 overflow-y-auto"></div>
+    <div class="mt-4 flex gap-2">
+      <button type="button" id="btnCancelarEvento" class="btn-soft flex-1" data-cerrar="modalSelectorEvento">Cancelar</button>
+      <button type="button" id="btnConfirmarEvento" class="btn-primary flex-1" disabled>Confirmar</button>
     </div>
   </div>
 </div>

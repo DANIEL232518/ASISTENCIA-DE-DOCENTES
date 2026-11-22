@@ -477,19 +477,39 @@ async function cargarDashboard() {
 /* Escaneo QR                                                          */
 /* ------------------------------------------------------------------ */
 async function cargarEscaner() {
-  const [docentes, evento] = await Promise.all([
+  const [docentes, evento, eventosHoy] = await Promise.all([
     api('/api/docentes/activos'),
     api('/api/eventos/activo').catch(() => null),
+    api(`/api/eventos?fecha=${hoyISO()}`).catch(() => []),
   ]);
   state.docentes = docentes;
   state.eventoActivo = evento;
+  state.eventosHoy = Array.isArray(eventosHoy) ? eventosHoy : [];
   pintarBarraEvento();
   pintarRecientes();
+}
+
+/** Eventos activos de hoy cuyo bloque horario contiene el momento actual. */
+function eventosEnCurso() {
+  const ahora = new Date();
+  const minAhora = ahora.getHours() * 60 + ahora.getMinutes();
+  return (state.eventosHoy || []).filter((ev) => {
+    const ini = minutosDe(hhmm(ev.hora_inicio));
+    const fin = minutosDe(hhmm(ev.hora_fin));
+    return minAhora >= ini && minAhora < fin;
+  });
 }
 
 function pintarBarraEvento() {
   const caja = $('#scanEventoInfo');
   const ev = state.eventoActivo;
+  const enCurso = eventosEnCurso();
+  if (enCurso.length > 1) {
+    caja.innerHTML = `
+      <span class="badge-tardanza">${enCurso.length} eventos en paralelo</span>
+      <span class="ml-2 text-xs font-medium">Al escanear podrás elegir en cuál registrar.</span>`;
+    return;
+  }
   if (!ev) {
     caja.innerHTML = `
       <span class="badge-tardanza">Sin bloque activo</span>
@@ -599,6 +619,60 @@ function mostrarTarjetaEscaneo({ docente, calculo, extra = null, estadoTarjeta =
   }, estadoTarjeta === 'optimista' ? 6000 : 4200);
 }
 
+/**
+ * Selector de evento para escaneos con eventos en paralelo.
+ * Muestra la lista de bloques activos ahora mismo; al confirmar se llama
+ * `callback(eventoElegido)` y se registra la asistencia en ese evento.
+ */
+function mostrarSelectorEvento(eventos, docente, callback) {
+  const modal = $('#modalSelectorEvento');
+  const lista = $('#selectorEventoLista');
+  const btnOk = $('#btnConfirmarEvento');
+  const sub = $('#selectorEventoSub');
+  if (!modal || !lista || !btnOk) return;
+
+  sub.textContent = `Varios bloques están en curso. ¿En cuál registrar el ingreso de ${docente.nombre_completo}?`;
+  let elegido = null;
+
+  lista.innerHTML = eventos
+    .map(
+      (ev) => `
+    <label class="flex cursor-pointer items-start gap-3 rounded-xl border border-slate-200 p-3 hover:border-emerald-500 hover:bg-emerald-50/50 dark:border-slate-800 dark:hover:border-emerald-700 dark:hover:bg-emerald-950/30">
+      <input type="radio" name="selectorEvento" value="${ev.id}" class="mt-1 h-4 w-4 shrink-0 accent-emerald-600" />
+      <span class="min-w-0 flex-1">
+        <span class="block truncate text-sm font-bold text-slate-800 dark:text-slate-100">${esc(ev.titulo)}</span>
+        <span class="mt-0.5 block text-xs font-medium text-slate-500 dark:text-slate-400">
+          ${hhmm(ev.hora_inicio)} – ${hhmm(ev.hora_fin)} · tolerancia ${ev.tolerancia_minutos} min
+        </span>
+        <span class="mt-1 inline-block badge-neutral">${ev.es_espontaneo ? 'Espontáneo' : 'Programado'}</span>
+      </span>
+    </label>`
+    )
+    .join('');
+
+  btnOk.disabled = true;
+  elegido = null;
+
+  lista.querySelectorAll('input[name="selectorEvento"]').forEach((r) => {
+    r.addEventListener('change', () => {
+      elegido = eventos.find((e) => e.id === Number(r.value)) || null;
+      btnOk.disabled = !elegido;
+    });
+  });
+
+  btnOk.onclick = () => {
+    if (!elegido) return;
+    cerrarModal('modalSelectorEvento');
+    toast(`Ingresaste a: ${elegido.titulo}`, 'ok');
+    callback(elegido);
+  };
+
+  const btnCancelar = $('#btnCancelarEvento');
+  if (btnCancelar) btnCancelar.onclick = () => cerrarModal('modalSelectorEvento');
+
+  abrirModal('modalSelectorEvento');
+}
+
 async function procesarEscaneo(texto) {
   const token = extraerToken(texto);
   if (!token) return;
@@ -628,7 +702,33 @@ async function procesarEscaneo(texto) {
     return;
   }
 
-  if (state.escaneados.has(docente.qr_token)) {
+  // ---- ¿Hay varios eventos en paralelo ahora mismo? → elegir antes de registrar ----
+  const enCurso = eventosEnCurso();
+  if (enCurso.length > 1) {
+    // Mientras el selector esté abierto no se procesan nuevos escaneos.
+    const sel = $('#modalSelectorEvento');
+    if (sel && !sel.classList.contains('hidden')) return;
+    mostrarSelectorEvento(enCurso, docente, (eventoSel) => registrarEscaneo(docente, eventoSel));
+    return;
+  }
+
+  // Un solo evento en curso (o ninguno): se usa el activo/en curso directamente.
+  const evento = enCurso[0] || state.eventoActivo;
+  await registrarEscaneo(docente, evento);
+}
+
+/** Clave de duplicado por (evento, docente): permite asistir a dos eventos paralelos. */
+function claveEscaneo(docente, evento) {
+  return `${evento ? evento.id : 'sin-evento'}:${docente.qr_token}`;
+}
+
+/** Registro optimista + POST al servidor para un evento ya elegido. */
+async function registrarEscaneo(docente, evento) {
+  const token = docente.qr_token;
+  const clave = claveEscaneo(docente, evento);
+
+  // Duplicado en memoria por este evento (el servidor también lo valida).
+  if (state.escaneados.has(clave)) {
     beep(false);
     mostrarTarjetaEscaneo({
       docente,
@@ -647,15 +747,13 @@ async function procesarEscaneo(texto) {
     return;
   }
 
-  // ---- Optimistic UI: validación en memoria + tarjeta inmediata ----
-  const evento = state.eventoActivo;
   const calculo = evento
     ? calcularLocal(evento)
     : { computable: hhmmss(new Date().toISOString()), estado: 'PUNTUAL', anticipado: false };
 
   mostrarTarjetaEscaneo({ docente, calculo, estadoTarjeta: 'optimista' });
   beep(true);
-  state.escaneados.add(docente.qr_token);
+  state.escaneados.add(clave);
 
   // ---- POST en segundo plano ----
   try {
@@ -679,7 +777,7 @@ async function procesarEscaneo(texto) {
     });
     pintarRecientes();
   } catch (e) {
-    state.escaneados.delete(docente.qr_token);
+    state.escaneados.delete(clave);
     beep(false);
     if (e.status === 409) {
       mostrarTarjetaEscaneo({
@@ -695,7 +793,7 @@ async function procesarEscaneo(texto) {
             <p class="text-xs font-bold text-amber-700 dark:text-amber-300">${esc(e.message)}</p>
           </div>
         </div>`;
-      state.escaneados.add(docente.qr_token);
+      state.escaneados.add(clave);
       toast(e.message, 'warn');
     } else {
       $('#scanResultado').innerHTML = `
@@ -1986,7 +2084,26 @@ function enlazarAcciones() {
   $$('[data-cerrar]').forEach((btn) => {
     btn.addEventListener('click', () => cerrarModal(btn.dataset.cerrar));
   });
-  ['modalDocente', 'modalTarifa', 'modalUsuario', 'modalCredencial'].forEach((id) => {
+
+  // Botones de calendario (⬜) junto a los inputs type="date": abren el
+  // selector nativo del navegador en el input asociado (btn-cal-<idInput>).
+  $$('button[id^="btn-cal-"]').forEach((btn) => {
+    const input = document.getElementById(btn.id.replace('btn-cal-', ''));
+    if (!input) return;
+    btn.addEventListener('click', () => {
+      if (typeof input.showPicker === 'function') {
+        try {
+          input.showPicker();
+          return;
+        } catch (e) {
+          /* Safari antiguo: fallback abajo */
+        }
+      }
+      input.focus();
+      if (typeof input.click === 'function') input.click();
+    });
+  });
+  ['modalDocente', 'modalTarifa', 'modalUsuario', 'modalCredencial', 'modalSelectorEvento'].forEach((id) => {
     const m = document.getElementById(id);
     if (!m) return;
     m.addEventListener('click', (ev) => {
@@ -1995,7 +2112,7 @@ function enlazarAcciones() {
   });
   document.addEventListener('keydown', (ev) => {
     if (ev.key === 'Escape')
-      ['modalDocente', 'modalTarifa', 'modalUsuario', 'modalCredencial'].forEach(cerrarModal);
+      ['modalDocente', 'modalTarifa', 'modalUsuario', 'modalCredencial', 'modalSelectorEvento'].forEach(cerrarModal);
   });
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) Scanner.detener();

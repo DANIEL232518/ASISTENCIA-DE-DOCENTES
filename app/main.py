@@ -128,17 +128,8 @@ def hoy() -> date:
 async def hay_solapamiento(
     db: AsyncSession, fecha: date, inicio: time, fin: time, ignorar_id: int | None = None
 ) -> bool:
-    """No existen eventos paralelos: se verifica solapamiento en la misma fecha."""
-    stmt = select(func.count()).select_from(Evento).where(
-        Evento.fecha == fecha,
-        Evento.activo.is_(True),
-        Evento.hora_inicio < fin,
-        Evento.hora_fin > inicio,
-    )
-    if ignorar_id is not None:
-        stmt = stmt.where(Evento.id != ignorar_id)
-    total = (await db.scalar(stmt)) or 0
-    return total > 0
+    """Actualmente permite solapamiento (eventos en paralelo)."""
+    return False
 
 
 async def evento_en_bloque(
@@ -727,13 +718,6 @@ async def crear_evento(
                 detail="Un administrativo solo puede crear eventos espontáneos para hoy.",
             )
 
-    if await hay_solapamiento(db, datos.fecha, datos.hora_inicio, datos.hora_fin):
-        raise HTTPException(
-            status_code=409,
-            detail="Ya existe un evento que se cruza con ese horario en la misma fecha. "
-                    "No se permiten eventos paralelos.",
-        )
-
     evento = Evento(
         titulo=datos.titulo,
         fecha=datos.fecha,
@@ -769,15 +753,13 @@ async def crear_eventos_recurrentes(
     """Genera una instancia por cada día seleccionado dentro del rango."""
     grupo_id = utils_qr.nuevo_qr_token().replace("DOC-", "SER-")
     creados: list[int] = []
+    # No se omite nada por solapamiento: se permiten eventos en paralelo.
     omitidos = 0
 
     actual = datos.desde
     while actual <= datos.hasta:
         if actual.weekday() in datos.dias:
-            if await hay_solapamiento(db, actual, datos.hora_inicio, datos.hora_fin):
-                omitidos += 1
-            else:
-                evento = Evento(
+            evento = Evento(
                     titulo=datos.titulo,
                     fecha=actual,
                     hora_inicio=datos.hora_inicio,
@@ -789,8 +771,8 @@ async def crear_eventos_recurrentes(
                     creado_por_id=usuario.id,
                     creado_en=ahora(),
                 )
-                db.add(evento)
-                creados.append(1)
+            db.add(evento)
+            creados.append(1)
         actual += timedelta(days=1)
 
     try:
@@ -828,10 +810,6 @@ async def editar_evento(
     nuevo_fin = cambios.get("hora_fin", evento.hora_fin)
     if nuevo_fin <= nuevo_inicio:
         raise HTTPException(status_code=400, detail="La hora de fin debe ser posterior al inicio.")
-    if await hay_solapamiento(
-        db, nueva_fecha, nuevo_inicio, nuevo_fin, ignorar_id=evento.id
-    ):
-        raise HTTPException(status_code=409, detail="Ese horario se cruza con otro evento.")
 
     for campo, valor in cambios.items():
         setattr(evento, campo, valor)
