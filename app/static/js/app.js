@@ -302,6 +302,10 @@ const state = {
 
 const VISTAS = ['dashboard', 'escanear', 'historial', 'pagos', 'programar', 'docentes', 'credenciales', 'usuarios'];
 
+// Límite de docentes activos. Debe coincidir con MAX_DOCENTES_ACTIVOS del backend
+// (app/models.py). Se centraliza aquí para no repetir el número en la UI.
+const MAX_DOCENTES = 40;
+
 const esDirectora = () => !!USER && USER.rol === 'DIRECTORA';
 
 function iniciarApp() {
@@ -428,7 +432,7 @@ async function cargarDashboard() {
         ${hhmm(ev.hora_inicio)} – ${hhmm(ev.hora_fin)} · tolerancia ${ev.tolerancia_minutos} min
       </p>
       <div class="flex flex-wrap gap-2 pt-1">
-        <span class="badge-neutral">${esc(ev.tipo_etiqueta || (ev.es_espontaneo ? 'Espontáneo' : 'Programado'))}</span>
+        <span class="badge-neutral">${esc(ev.es_espontaneo ? 'Espontáneo' : 'Programado')}</span>
         <span class="badge-neutral">${d.asistencias_hoy} registros hoy</span>
       </div>`;
   } else if (d.proximo_evento) {
@@ -500,14 +504,54 @@ function eventosEnCurso() {
   });
 }
 
+/** Eventos de hoy, ordenados desde el primero del día (el que aún no inicia incluido). */
+function eventosDelDia() {
+  const enCursoIds = new Set(eventosEnCurso().map((e) => e.id));
+  const minAhora = new Date().getHours() * 60 + new Date().getMinutes();
+  return [...(state.eventosHoy || [])]
+    .sort((a, b) => {
+      const cmp = minutosDe(hhmm(a.hora_inicio)) - minutosDe(hhmm(b.hora_inicio));
+      return cmp !== 0 ? cmp : a.id - b.id;
+    })
+    .map((ev) => ({
+      ...ev,
+      _enCurso: enCursoIds.has(ev.id),
+      _cerrado: minAhora >= minutosDe(hhmm(ev.hora_fin)),
+    }));
+}
+
+/** Eventos de hoy que faltan por cerrarse (incluye los que aún no inician). */
+function eventosAbiertos() {
+  return eventosDelDia().filter((ev) => !ev._cerrado);
+}
+
 function pintarBarraEvento() {
   const caja = $('#scanEventoInfo');
   const ev = state.eventoActivo;
   const enCurso = eventosEnCurso();
+  const delDia = eventosDelDia();
+  if (delDia.length > 1) {
+    const abiertos = delDia.filter((x) => !x._cerrado).length;
+    caja.innerHTML = `
+      <span class="badge-tardanza">${delDia.length} eventos hoy${
+        abiertos < delDia.length ? ` · ${abiertos} abiertos` : ''
+      }</span>
+      <span class="ml-2 text-xs font-medium">Al escanear se te pedirá elegir en cuál registrar.</span>`;
+    return;
+  }
   if (enCurso.length > 1) {
     caja.innerHTML = `
       <span class="badge-tardanza">${enCurso.length} eventos en paralelo</span>
       <span class="ml-2 text-xs font-medium">Al escanear podrás elegir en cuál registrar.</span>`;
+    return;
+  }
+  if (delDia.length === 1 && delDia[0]._cerrado) {
+    const e = delDia[0];
+    caja.innerHTML = `
+      <span class="font-bold text-slate-800 dark:text-slate-100">${esc(e.titulo)}</span>
+      <span class="ml-1">· ${hhmm(e.hora_inicio)}–${hhmm(e.hora_fin)}</span>
+      <span class="ml-2 badge-neutral">Cerrado</span>
+      <span class="ml-2 text-xs font-medium">Ya no admite ingresos.</span>`;
     return;
   }
   if (!ev) {
@@ -620,34 +664,72 @@ function mostrarTarjetaEscaneo({ docente, calculo, extra = null, estadoTarjeta =
 }
 
 /**
- * Selector de evento para escaneos con eventos en paralelo.
- * Muestra la lista de bloques activos ahora mismo; al confirmar se llama
- * `callback(eventoElegido)` y se registra la asistencia en ese evento.
+ * Selector de evento: siempre que el día tiene más de un bloque, se elige en
+ * cuál registrar. La lista contiene solo los eventos que faltan por cerrarse,
+ * ordenados desde el primero del día (aunque aún no hayan iniciado).
+ *
+ * @param {Array} eventos   eventos abiertos a elegir
+ * @param {object} docente  docente que se está registrando
+ * @param {Function} callback  al confirmar: callback(eventoElegido)
+ * @param {Array} registrados  ids de eventos donde el docente ya asistió hoy
  */
-function mostrarSelectorEvento(eventos, docente, callback) {
+function mostrarSelectorEvento(eventos, docente, callback, registrados = []) {
   const modal = $('#modalSelectorEvento');
   const lista = $('#selectorEventoLista');
   const btnOk = $('#btnConfirmarEvento');
   const sub = $('#selectorEventoSub');
   if (!modal || !lista || !btnOk) return;
 
-  sub.textContent = `Varios bloques están en curso. ¿En cuál registrar el ingreso de ${docente.nombre_completo}?`;
+  const idsReg = new Set(registrados || []);
+  const yaRegistrados = eventos.filter((ev) => idsReg.has(ev.id)).length;
+  sub.textContent =
+    `Hay ${eventos.length} evento${eventos.length === 1 ? '' : 's'} abierto${eventos.length === 1 ? '' : 's'} hoy. ` +
+    `¿En cuál registrar el ingreso de ${docente.nombre_completo}?` +
+    (yaRegistrados === eventos.length
+      ? ' Ya está registrado en todos: solo puedes corregir desde Historial.'
+      : '');
   let elegido = null;
 
   lista.innerHTML = eventos
-    .map(
-      (ev) => `
-    <label class="flex cursor-pointer items-start gap-3 rounded-xl border border-slate-200 p-3 hover:border-emerald-500 hover:bg-emerald-50/50 dark:border-slate-800 dark:hover:border-emerald-700 dark:hover:bg-emerald-950/30">
-      <input type="radio" name="selectorEvento" value="${ev.id}" class="mt-1 h-4 w-4 shrink-0 accent-emerald-600" />
+    .map((ev) => {
+      const minAhora = new Date().getHours() * 60 + new Date().getMinutes();
+      const ini = minutosDe(hhmm(ev.hora_inicio));
+      const fin = minutosDe(hhmm(ev.hora_fin));
+      const estado = ev._enCurso
+        ? '<span class="badge-tardanza">En curso</span>'
+        : minAhora < ini
+        ? '<span class="badge-neutral">Aún no inicia</span>'
+        : '<span class="badge-neutral">Programado</span>';
+      // ¿Ya asistió a este evento, o a otro que se cruza con este?
+      const yaEste = idsReg.has(ev.id);
+      const cruza = !yaEste && [...idsReg].some((id) => {
+        const otro = (state.eventosHoy || []).find((e) => e.id === id);
+        if (!otro) return false;
+        const oIni = minutosDe(hhmm(otro.hora_inicio));
+        const oFin = minutosDe(hhmm(otro.hora_fin));
+        return ini < oFin && oIni < fin;
+      });
+      const aviso = yaEste
+        ? '<span class="badge-neutral">Ya registrado</span>'
+        : cruza
+        ? '<span class="badge-tardanza" title="Ya asistió a otro evento que se cruza con este; el pago sumaría ambas horas.">⚠ Cruza con otro evento donde ya asistió</span>'
+        : '';
+      return `
+    <label class="flex ${yaEste ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'} items-start gap-3 rounded-xl border border-slate-200 p-3 ${
+        yaEste ? '' : 'hover:border-emerald-500 hover:bg-emerald-50/50'
+      } dark:border-slate-800 ${yaEste ? '' : 'dark:hover:border-emerald-700 dark:hover:bg-emerald-950/30'}">
+      <input type="radio" name="selectorEvento" value="${ev.id}" class="mt-1 h-4 w-4 shrink-0 accent-emerald-600" ${
+        yaEste ? 'disabled' : ''
+      } />
       <span class="min-w-0 flex-1">
         <span class="block truncate text-sm font-bold text-slate-800 dark:text-slate-100">${esc(ev.titulo)}</span>
         <span class="mt-0.5 block text-xs font-medium text-slate-500 dark:text-slate-400">
           ${hhmm(ev.hora_inicio)} – ${hhmm(ev.hora_fin)} · tolerancia ${ev.tolerancia_minutos} min
         </span>
-        <span class="mt-1 inline-block badge-neutral">${ev.es_espontaneo ? 'Espontáneo' : 'Programado'}</span>
+        <span class="mt-1 inline-flex flex-wrap gap-1">${estado}<span class="badge-neutral">${ev.es_espontaneo ? 'Espontáneo' : 'Programado'}</span>${aviso}</span>
       </span>
-    </label>`
-    )
+    </label>`;
+    })
     .join('');
 
   btnOk.disabled = true;
@@ -668,9 +750,25 @@ function mostrarSelectorEvento(eventos, docente, callback) {
   };
 
   const btnCancelar = $('#btnCancelarEvento');
+  // Al cancelar, `cerrarModal` libera el anti-duplicado para poder re-escanear.
   if (btnCancelar) btnCancelar.onclick = () => cerrarModal('modalSelectorEvento');
 
   abrirModal('modalSelectorEvento');
+}
+
+/** Aviso claro en la zona de resultado cuando el escaneo no puede continuar. */
+function avisarEscaneo(titulo, detalle) {
+  beep(false);
+  const caja = $('#scanResultado');
+  if (!caja) return;
+  caja.innerHTML = `
+    <div class="flex items-center gap-3">
+      <div class="flex h-16 w-16 shrink-0 items-center justify-center rounded-xl bg-amber-500 text-2xl font-black text-white">!</div>
+      <div class="min-w-0">
+        <p class="text-base font-extrabold text-amber-700 dark:text-amber-200">${esc(titulo)}</p>
+        <p class="text-xs font-medium text-amber-600 dark:text-amber-300">${esc(detalle)}</p>
+      </div>
+    </div>`;
 }
 
 async function procesarEscaneo(texto) {
@@ -702,19 +800,47 @@ async function procesarEscaneo(texto) {
     return;
   }
 
-  // ---- ¿Hay varios eventos en paralelo ahora mismo? → elegir antes de registrar ----
-  const enCurso = eventosEnCurso();
-  if (enCurso.length > 1) {
+  // ---- Varias eventos hoy → siempre preguntar, solo entre los que faltan por cerrar ----
+  const delDia = eventosDelDia();
+  if (delDia.length > 1) {
     // Mientras el selector esté abierto no se procesan nuevos escaneos.
     const sel = $('#modalSelectorEvento');
     if (sel && !sel.classList.contains('hidden')) return;
-    mostrarSelectorEvento(enCurso, docente, (eventoSel) => registrarEscaneo(docente, eventoSel));
+    const abiertos = delDia.filter((ev) => !ev._cerrado);
+    if (!abiertos.length) {
+      avisarEscaneo('Eventos cerrados', 'Todos los eventos de hoy ya cerraron y ya no admiten ingresos.');
+      return;
+    }
+    // Asistencias del docente hoy: para marcar los ya registrados y los cruces.
+    let registrados = [];
+    try {
+      const r = await api(`/api/asistencias?desde=${hoyISO()}&hasta=${hoyISO()}&docente_id=${docente.id}`);
+      if (Array.isArray(r)) registrados = r.map((a) => a.evento_id);
+    } catch (_) {
+      registrados = [];
+    }
+    mostrarSelectorEvento(
+      abiertos,
+      docente,
+      (eventoSel) => registrarEscaneo(docente, eventoSel),
+      registrados
+    );
     return;
   }
 
-  // Un solo evento en curso (o ninguno): se usa el activo/en curso directamente.
-  const evento = enCurso[0] || state.eventoActivo;
-  await registrarEscaneo(docente, evento);
+  // Un solo evento hoy: solo se registra si aún no ha cerrado.
+  if (delDia.length === 1) {
+    const ev = delDia[0];
+    if (ev._cerrado) {
+      avisarEscaneo('Evento cerrado', `«${ev.titulo}» cerró a las ${hhmm(ev.hora_fin)} y ya no admite ingresos.`);
+      return;
+    }
+    await registrarEscaneo(docente, ev);
+    return;
+  }
+
+  // Sin eventos hoy no hay dónde registrar.
+  avisarEscaneo('Sin eventos hoy', 'No hay bloques horarios para hoy. Programa uno antes de escanear.');
 }
 
 /** Clave de duplicado por (evento, docente): permite asistir a dos eventos paralelos. */
@@ -1039,7 +1165,7 @@ async function consultarHistorial() {
 
   $$('[data-eliminar-asistencia]', tbody).forEach((btn) => {
     btn.addEventListener('click', async () => {
-      if (!confirm('¿Eliminar este registro de asistencia? Quedará en el historial del sistema.')) return;
+      if (!confirm('¿Eliminar este registro de asistencia? Se eliminará de forma permanente.')) return;
       try {
         await api(`/api/asistencias/${btn.dataset.eliminarAsistencia}`, { method: 'DELETE' });
         toast('Registro eliminado.', 'ok');
@@ -1521,6 +1647,25 @@ function enlazarProgramacion() {
         return;
       }
 
+      // Pre-validación (solo para hoy): evita el viaje si ya existe un evento
+      // con el mismo nombre y hora. El servidor igual lo verifica (409).
+      if (fecha === hoyISO()) {
+        const clave = (s) =>
+          String(s)
+            .normalize('NFKD')
+            .replace(/[\u0300-\u036f]/g, '')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .toLowerCase();
+        const choque = (state.eventosHoy || []).some(
+          (e) => hhmm(e.hora_inicio) === inicio && clave(e.titulo) === clave(titulo)
+        );
+        if (choque) {
+          toast(`Ya existe «${titulo}» a las ${inicio} en esa fecha.`, 'warn');
+          return;
+        }
+      }
+
       try {
         await api('/api/eventos', {
           method: 'POST',
@@ -1646,14 +1791,14 @@ async function cargarDocentes() {
     const todos = await api('/api/docentes');
     totalActivos = todos.length;
   }
-  $('#docContador').textContent = `${totalActivos} / 40 docentes activos`;
-  const pct = Math.min(100, Math.round((totalActivos / 40) * 100));
+  $('#docContador').textContent = `${totalActivos} / ${MAX_DOCENTES} docentes activos`;
+  const pct = Math.min(100, Math.round((totalActivos / MAX_DOCENTES) * 100));
   $('#docBarra').style.width = `${pct}%`;
   $('#docBarra').className =
     'h-full rounded-full transition-all duration-500 ' +
     (pct >= 100 ? 'bg-rose-500' : pct >= 80 ? 'bg-amber-500' : 'bg-emerald-500');
   $('#docPorcentaje').textContent = `${pct}%`;
-  $('#btnNuevoDocente').disabled = totalActivos >= 40;
+  $('#btnNuevoDocente').disabled = totalActivos >= MAX_DOCENTES;
 
   const lista = $('#listaDocentes');
   $('#docVacio').hidden = docentes.length > 0;
@@ -2021,6 +2166,11 @@ function cerrarModal(id) {
   if (!m) return;
   m.classList.add('hidden');
   m.classList.remove('flex');
+  // Al cerrar el selector de evento se permite volver a leer el mismo QR.
+  if (id === 'modalSelectorEvento') {
+    procesarEscaneo._ultimo = null;
+    procesarEscaneo._t = 0;
+  }
 }
 
 function debounce(fn, ms) {

@@ -6,6 +6,7 @@ import hashlib
 import io
 import logging
 import os
+import unicodedata
 import zipfile
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
@@ -125,11 +126,47 @@ def hoy() -> date:
     return ahora().date()
 
 
-async def hay_solapamiento(
-    db: AsyncSession, fecha: date, inicio: time, fin: time, ignorar_id: int | None = None
-) -> bool:
-    """Actualmente permite solapamiento (eventos en paralelo)."""
-    return False
+def _clave_evento(titulo: str) -> str:
+    """Título normalizado para detectar eventos repetidos.
+
+    Quita acentos, colapsa espacios y pasa a minúsculas, de modo que
+    "Jornada de Reforzamiento" y "jornada  de reforzamiento" cuenten igual.
+    """
+    base = unicodedata.normalize("NFKD", titulo or "")
+    base = "".join(c for c in base if not unicodedata.combining(c))
+    return " ".join(base.split()).casefold()
+
+
+async def evento_duplicado(
+    db: AsyncSession,
+    fecha: date,
+    titulo: str,
+    inicio: time,
+    ignorar_id: int | None = None,
+) -> Optional[Evento]:
+    """Evento existente con el mismo nombre y la misma hora en esa fecha.
+
+    Los eventos en paralelo están permitidos (horarios que se solapan), pero no
+    se aceptan dos eventos idénticos: mismo nombre + misma hora de inicio en el
+    mismo día. Se compara por fecha completa, así que una serie recurrente puede
+    repetir el título en fechas distintas.
+    """
+    clave = _clave_evento(titulo)
+    stmt = select(Evento).where(Evento.fecha == fecha)
+    if ignorar_id is not None:
+        stmt = stmt.where(Evento.id != ignorar_id)
+    for ev in (await db.scalars(stmt)).all():
+        if ev.hora_inicio == inicio and _clave_evento(ev.titulo) == clave:
+            return ev
+    return None
+
+
+def _mensaje_duplicado(ev: Evento) -> str:
+    return (
+        f"Ya existe «{ev.titulo}» el {ev.fecha.strftime('%d/%m/%Y')} de "
+        f"{ev.hora_inicio.strftime('%H:%M')} a {ev.hora_fin.strftime('%H:%M')}. "
+        "No se permiten dos eventos con el mismo nombre y hora."
+    )
 
 
 async def evento_en_bloque(
@@ -164,34 +201,30 @@ async def arrancar() -> None:
     await esperar_base_de_datos()
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
-        # Migración ligera: create_all no altera tablas existentes. La tarifa por
-        # hora se añadió después de la primera versión de la app.
-        await conn.execute(
-            text(
-                "ALTER TABLE docentes "
-                "ADD COLUMN IF NOT EXISTS tarifa_por_hora FLOAT NOT NULL DEFAULT 0"
-            )
+        # Migración ligera: create_all no altera tablas existentes. Estas columnas
+        # se añadieron después de la primera versión de la app. Se ejecutan de
+        # forma tolerante a fallos porque algunos dialectos (p. ej. SQLite, usado
+        # en pruebas locales con aiosqlite) no soportan "ADD COLUMN IF NOT
+        # EXISTS"; en una BD nueva create_all ya las creó, así que un fallo aquí
+        # es inocuo y no debe tumbar el arranque.
+        migraciones = (
+            "ALTER TABLE docentes "
+            "ADD COLUMN IF NOT EXISTS tarifa_por_hora FLOAT NOT NULL DEFAULT 0",
+            "ALTER TABLE asistencias "
+            "ADD COLUMN IF NOT EXISTS pagado BOOLEAN NOT NULL DEFAULT FALSE",
+            "ALTER TABLE asistencias "
+            "ADD COLUMN IF NOT EXISTS pago_id INTEGER "
+            "REFERENCES pagos_docentes(id) ON DELETE SET NULL",
+            "ALTER TABLE asistencias "
+            "ADD COLUMN IF NOT EXISTS monto_pagado FLOAT",
+            "CREATE INDEX IF NOT EXISTS ix_asistencias_pagado ON asistencias (pagado)",
+            "CREATE INDEX IF NOT EXISTS ix_asistencias_pago_id ON asistencias (pago_id)",
         )
-        # Pago de asistencias: columnas añadidas junto con la tabla pagos_docentes.
-        await conn.execute(
-            text(
-                "ALTER TABLE asistencias "
-                "ADD COLUMN IF NOT EXISTS pagado BOOLEAN NOT NULL DEFAULT FALSE"
-            )
-        )
-        await conn.execute(
-            text(
-                "ALTER TABLE asistencias "
-                "ADD COLUMN IF NOT EXISTS pago_id INTEGER "
-                "REFERENCES pagos_docentes(id) ON DELETE SET NULL"
-            )
-        )
-        await conn.execute(
-            text("CREATE INDEX IF NOT EXISTS ix_asistencias_pagado ON asistencias (pagado)")
-        )
-        await conn.execute(
-            text("CREATE INDEX IF NOT EXISTS ix_asistencias_pago_id ON asistencias (pago_id)")
-        )
+        for sql in migraciones:
+            try:
+                await conn.execute(text(sql))
+            except Exception:  # noqa: BLE001 - columna ya existente o dialecto sin soporte
+                logger.debug("Migración omitida (ya aplicada o no soportada): %s", sql)
     await seed()
     logger.info("Aplicación lista en %s", os.getenv("BASE_URL", "http://localhost:8000"))
 
@@ -718,6 +751,10 @@ async def crear_evento(
                 detail="Un administrativo solo puede crear eventos espontáneos para hoy.",
             )
 
+    repetido = await evento_duplicado(db, datos.fecha, datos.titulo, datos.hora_inicio)
+    if repetido is not None:
+        raise HTTPException(status_code=409, detail=_mensaje_duplicado(repetido))
+
     evento = Evento(
         titulo=datos.titulo,
         fecha=datos.fecha,
@@ -734,6 +771,10 @@ async def crear_evento(
         await db.commit()
     except IntegrityError:
         await db.rollback()
+        # Si fue el duplicado (nombre + hora), se avisa con el evento encontrado.
+        repetido = await evento_duplicado(db, datos.fecha, datos.titulo, datos.hora_inicio)
+        if repetido is not None:
+            raise HTTPException(status_code=409, detail=_mensaje_duplicado(repetido))
         raise HTTPException(status_code=409, detail="No se pudo crear el evento.")
     await db.refresh(evento)
     return schemas.EventoOut.model_validate(evento)
@@ -753,24 +794,30 @@ async def crear_eventos_recurrentes(
     """Genera una instancia por cada día seleccionado dentro del rango."""
     grupo_id = utils_qr.nuevo_qr_token().replace("DOC-", "SER-")
     creados: list[int] = []
-    # No se omite nada por solapamiento: se permiten eventos en paralelo.
+    # Se permite solapamiento con otros horarios (eventos en paralelo), pero no
+    # repetir un evento con el mismo nombre y hora en la misma fecha.
     omitidos = 0
 
     actual = datos.desde
     while actual <= datos.hasta:
         if actual.weekday() in datos.dias:
+            repetido = await evento_duplicado(db, actual, datos.titulo, datos.hora_inicio)
+            if repetido is not None:
+                omitidos += 1
+                actual += timedelta(days=1)
+                continue
             evento = Evento(
-                    titulo=datos.titulo,
-                    fecha=actual,
-                    hora_inicio=datos.hora_inicio,
-                    hora_fin=datos.hora_fin,
-                    tolerancia_minutos=datos.tolerancia_minutos,
-                    es_espontaneo=False,
-                    activo=True,
-                    grupo_id=grupo_id,
-                    creado_por_id=usuario.id,
-                    creado_en=ahora(),
-                )
+                titulo=datos.titulo,
+                fecha=actual,
+                hora_inicio=datos.hora_inicio,
+                hora_fin=datos.hora_fin,
+                tolerancia_minutos=datos.tolerancia_minutos,
+                es_espontaneo=False,
+                activo=True,
+                grupo_id=grupo_id,
+                creado_por_id=usuario.id,
+                creado_en=ahora(),
+            )
             db.add(evento)
             creados.append(1)
         actual += timedelta(days=1)
@@ -785,10 +832,14 @@ async def crear_eventos_recurrentes(
         "ok": True,
         "grupo_id": grupo_id,
         "generados": len(creados),
-        "omitidos_por_solape": omitidos,
+        "omitidos_por_duplicado": omitidos,
         "mensaje": (
             f"Se generaron {len(creados)} eventos."
-            + (f" {omitidos} fechas omitidas por solaparse con otro horario." if omitidos else "")
+            + (
+                f" {omitidos} fechas omitidas por ya existir un evento con el mismo nombre y hora."
+                if omitidos
+                else ""
+            )
         ),
     }
 
@@ -810,6 +861,13 @@ async def editar_evento(
     nuevo_fin = cambios.get("hora_fin", evento.hora_fin)
     if nuevo_fin <= nuevo_inicio:
         raise HTTPException(status_code=400, detail="La hora de fin debe ser posterior al inicio.")
+
+    nuevo_titulo = cambios.get("titulo", evento.titulo)
+    repetido = await evento_duplicado(
+        db, nueva_fecha, nuevo_titulo, nuevo_inicio, ignorar_id=evento.id
+    )
+    if repetido is not None:
+        raise HTTPException(status_code=409, detail=_mensaje_duplicado(repetido))
 
     for campo, valor in cambios.items():
         setattr(evento, campo, valor)
@@ -951,6 +1009,17 @@ async def escanear_qr(
         evento = await db.get(Evento, datos.evento_id)
         if evento is None or not evento.activo:
             raise HTTPException(status_code=404, detail="El evento seleccionado ya no está disponible.")
+        # Solo se registra en eventos que aún no han cerrado: una vez pasada la
+        # hora de fin el bloque queda cerrado y no admite ingresos nuevos.
+        cierre = datetime.combine(evento.fecha, evento.hora_fin)
+        if momento >= cierre:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"«{evento.titulo}» cerró a las {evento.hora_fin.strftime('%H:%M')} "
+                    "y ya no admite ingresos."
+                ),
+            )
     else:
         evento = await evento_en_bloque(db, momento)
         if evento is None:
@@ -1247,7 +1316,11 @@ async def _calcular_pagos(
         r["descuento"] += pago.descuento
         r["neto"] += pago.neto
         if a.pagado:
-            r["pagado"] += pago.neto
+            # El monto se congela al momento de pagar: si después cambia la
+            # tarifa o el horario del evento, lo ya pagado no se reescribe.
+            r["pagado"] += (
+                Decimal(str(a.monto_pagado)) if a.monto_pagado is not None else pago.neto
+            )
             if a.pago and (r["fecha_pago"] is None or a.pago.fecha_pago > r["fecha_pago"]):
                 r["fecha_pago"] = a.pago.fecha_pago
 
@@ -1284,16 +1357,19 @@ async def _calcular_pagos(
         "descuento": float(total_descuento),
         "neto": float(total_neto),
         "pagado": float(total_pagado),
-        "pendiente": round(float(total_neto - total_pagado), 2),
+        # Nunca negativo: si la tarifa bajó después de pagar, el excedente no es
+        # un saldo a favor que deba mostrarse como negativo.
+        "pendiente": round(max(0.0, float(total_neto - total_pagado)), 2),
     }
 
-    # Pagos registrados dentro del periodo consultado (para poder anularlos).
+    # Pagos registrados cuyo periodo se cruce con el rango consultado. Se filtra
+    # por el periodo que cubren (no por la fecha en que se registraron): pagar
+    # noviembre el 2 de diciembre debe seguir viéndose al consultar noviembre.
     stmt_pagos = (
         select(PagoDocente)
         .where(
-            PagoDocente.fecha_pago >= datetime.combine(fecha_desde, time.min),
-            PagoDocente.fecha_pago
-            < datetime.combine(fecha_hasta + timedelta(days=1), time.min),
+            PagoDocente.periodo_desde <= fecha_hasta,
+            PagoDocente.periodo_hasta >= fecha_desde,
         )
         .order_by(PagoDocente.fecha_pago.desc())
     )
@@ -1404,10 +1480,13 @@ async def registrar_pago(
     await db.flush()
 
     ids = [d["asistencia_id"] for d in pendientes]
+    # Neto calculado hoy por cada asistencia: queda congelado en ella.
+    montos = {d["asistencia_id"]: d["neto"] for d in pendientes}
     asistencias = (await db.scalars(select(Asistencia).where(Asistencia.id.in_(ids)))).all()
     for a in asistencias:
         a.pagado = True
         a.pago_id = pago.id
+        a.monto_pagado = montos.get(a.id)
 
     await db.commit()
     await db.refresh(pago)
@@ -1444,6 +1523,7 @@ async def anular_pago(
     for a in asistencias:
         a.pagado = False
         a.pago_id = None
+        a.monto_pagado = None
 
     await db.delete(pago)
     await db.commit()

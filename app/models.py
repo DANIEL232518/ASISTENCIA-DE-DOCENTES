@@ -100,7 +100,11 @@ class Docente(Base):
 
 
 class Evento(Base):
-    """Bloque horario general de ingreso (nunca hay eventos paralelos)."""
+    """Bloque horario general de ingreso.
+
+    Se permiten eventos en paralelo (horarios solapados en la misma fecha), pero no
+    dos con el mismo nombre y hora de inicio en ese día.
+    """
 
     __tablename__ = "eventos"
 
@@ -193,6 +197,9 @@ class Asistencia(Base):
     pago_id: Mapped[int | None] = mapped_column(
         ForeignKey("pagos_docentes.id", ondelete="SET NULL"), nullable=True, index=True
     )
+    # Neto cobrado al pagar esta asistencia. Se congela en el pago para que un
+    # cambio posterior de tarifa u horario no reescriba lo ya pagado.
+    monto_pagado: Mapped[float | None] = mapped_column(Float, nullable=True)
     creado_en: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=datetime.utcnow)
 
     evento: Mapped[Evento] = relationship(back_populates="asistencias", lazy="joined")

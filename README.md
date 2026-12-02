@@ -46,6 +46,22 @@ docker compose down -v       # detener y BORRAR base de datos y fotos
 docker compose up -d --build # reconstruir en segundo plano
 ```
 
+### Pruebas de integración
+
+Hay **un solo stack**: la suite `test_docker.py` corre contra esta misma pila (no necesita un
+segundo Docker ni otro puerto).
+
+```bash
+python test_docker.py                        # contra http://localhost:8000
+BASE=http://localhost:8099 python test_docker.py   # otra URL si hace falta
+```
+
+Crea sus datos con un sufijo único, compara contra el estado inicial (así funciona con datos
+reales cargados) y **borra al final todo lo que creó**: se puede repetir sin ensuciar la base.
+Solo necesita espacio libre en el límite de 40 docentes activos; los checks que no aplican a la
+base (p. ej. la cuenta de Secretaría en instalaciones viejas) se reportan como `SALTA`, no como
+falla.
+
 ### Notas importantes de cámara
 
 El navegador solo permite usar la cámara en **contexto seguro**: `http://localhost` funciona en la PC,
@@ -174,7 +190,18 @@ edita desde la app: toda cuenta nueva se crea como `ADMIN`.
 `id`, `titulo`, `fecha`, `hora_inicio`, `hora_fin`, `tolerancia_minutos` (default 5),
 `es_espontaneo`, `activo`, `grupo_id` (serie recurrente).
 
-* **Sin eventos paralelos**: el backend rechaza cualquier solapamiento horario en la misma fecha.
+* **Eventos en paralelo**: se permiten varios bloques horarios simultáneos en la misma fecha.
+  Si el día tiene más de un evento, el escáner **siempre pregunta** en cuál registrar el ingreso;
+  la lista contiene **solo los eventos que faltan por cerrarse**, ordenados desde el **primer
+  evento del día** (incluidos los que aún no inician). Si el docente ya asistió a otro evento
+  que se cruza con la opción elegida, la opción se marca **«⚠ Cruza con otro evento donde ya
+  asistió»** (se permite, pero se avisa: el pago sumaría ambas horas); si ya asistió a ese
+  mismo evento, la opción aparece deshabilitada. Cuando **todos** los eventos del día cerraron,
+  ya no se admiten ingresos (ni siquiera tarde): el backend responde `409` y la interfaz lo
+  avisa.
+* **Sin duplicados**: no se aceptan dos eventos con el mismo nombre y la misma hora de inicio en
+  la misma fecha (`409`); el nombre se compara ignorando acentos y espacios. En la serie recurrente
+  esas fechas se omiten y se reportan en `omitidos_por_duplicado`.
 * **Programación recurrente** (`POST /api/eventos/recurrente`): días de la semana + rango de fechas
   (mensual o anual) → genera una fila por instancia, todas con el mismo `grupo_id`.
 * **Evento espontáneo** (`POST /api/eventos`): bloque único rápido; es lo único que puede crear un Admin.
@@ -184,7 +211,8 @@ edita desde la app: toda cuenta nueva se crea como `ADMIN`.
 
 ### `asistencias`
 `id`, `evento_id`, `docente_id`, `registrado_por_id`, `hora_escaneo_real`, `hora_computable`, `estado`
-(`PUNTUAL` | `TARDANZA`), `pagado` (bool), `pago_id` + `UNIQUE(evento_id, docente_id)`.
+(`PUNTUAL` | `TARDANZA`), `pagado` (bool), `pago_id`, `monto_pagado` (neto congelado al pagar) +
+`UNIQUE(evento_id, docente_id)`.
 
 ### `pagos_docentes`
 `id`, `docente_id`, `periodo_desde`, `periodo_hasta`, `asistencias`, `bruto`, `descuento`, `neto`,
@@ -215,6 +243,15 @@ Reglas aplicadas en `POST /api/asistencias/escaneo`:
   pagar** (la tarjeta muestra por separado *Pendiente* y *Ya pagado*). El pago queda en
   la tabla **Pagos realizados** y puede anularse con `DELETE /api/pagos/{id}`, lo que
   devuelve las asistencias al estado pendiente.
+
+* **Montos congelados al pagar**: cada asistencia guarda en `monto_pagado` el neto cobrado
+  en ese momento. Si después cambias la tarifa de un docente o editas la duración de un
+  evento, **lo ya pagado no se reescribe** (el saldo pendiente se recalcula solo con lo
+  que falta por pagar). El saldo total **nunca queda negativo**.
+
+* **Pagos realizados por periodo**: la lista de pagos registrados se filtra por el
+  **periodo que cubre** el pago (no por la fecha en que se registró), así pagar noviembre
+  el 2 de diciembre sigue viéndose al consultar noviembre.
 
 ---
 
