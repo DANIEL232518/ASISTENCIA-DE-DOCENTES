@@ -800,6 +800,16 @@ async function procesarEscaneo(texto) {
     return;
   }
 
+  // ---- Refrescar eventos de hoy en cada escaneo: el escáner puede estar
+  // abierto toda la jornada y deben verse los eventos creados/modificados
+  // después de cargar la página. Solo se piden los que faltan por cerrar.
+  try {
+    const hoy = await api(`/api/eventos?fecha=${hoyISO()}`);
+    if (Array.isArray(hoy)) state.eventosHoy = hoy;
+  } catch (_) {
+    // Sin red seguimos con la última lista cargada.
+  }
+
   // ---- Varias eventos hoy → siempre preguntar, solo entre los que faltan por cerrar ----
   const delDia = eventosDelDia();
   if (delDia.length > 1) {
