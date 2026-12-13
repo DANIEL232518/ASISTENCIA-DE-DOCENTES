@@ -5,7 +5,7 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: asistencia
-      POSTGRES_PASSWORD: academia2026
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-academia2026}
       POSTGRES_DB: asistencia
       TZ: America/Lima
       PGTZ: America/Lima
@@ -30,10 +30,10 @@ services:
       db:
         condition: service_healthy
     ports:
-      - "8000:8000"
+      - "${APP_BIND:-8000}:8000"
     environment:
-      DATABASE_URL: postgresql+asyncpg://asistencia:academia2026@db:5432/asistencia
-      JWT_SECRET: clave-secreta-cambiar-en-produccion-9f2b7c1d
+      DATABASE_URL: postgresql+asyncpg://asistencia:${POSTGRES_PASSWORD:-academia2026}@db:5432/asistencia
+      JWT_SECRET: ${JWT_SECRET:-clave-secreta-cambiar-en-produccion-9f2b7c1d}
       JWT_MINUTOS: "720"
       TZ: America/Lima
       TZ_NAME: America/Lima
