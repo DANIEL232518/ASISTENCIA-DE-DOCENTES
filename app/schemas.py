@@ -3,12 +3,36 @@
 from __future__ import annotations
 
 from datetime import date, datetime, time
+from decimal import Decimal
 from typing import Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 
-Rol = Literal["DIRECTORA", "ADMIN"]
+Rol = Literal["DIRECTORA", "ADMIN", "DOCENTE"]
 Estado = Literal["PUNTUAL", "TARDANZA"]
+EstadoEstudiante = Literal["PRESENTE", "TARDANZA", "FALTA"]
+VigenciaQR = Literal["VIGENTE", "GRACIA", "CADUCADO"]
+Nivel = Literal["PRIMARIA", "SECUNDARIA"]
+Programa = Literal["MATEMATICAS", "NEUROKIDS"]
+SemaforoVacante = Literal["VERDE", "AMBAR", "ROJO"]
+
+GRADOS_VALIDOS: dict[str, tuple[str, ...]] = {
+    "PRIMARIA": (
+        "1° Primaria",
+        "2° Primaria",
+        "3° Primaria",
+        "4° Primaria",
+        "5° Primaria",
+        "6° Primaria",
+    ),
+    "SECUNDARIA": (
+        "1° Secundaria",
+        "2° Secundaria",
+        "3° Secundaria",
+        "4° Secundaria",
+        "5° Secundaria",
+    ),
+}
 
 
 class ORMModel(BaseModel):
@@ -29,6 +53,7 @@ class UsuarioOut(ORMModel):
     email: str
     rol: Rol
     activo: bool
+    docente_id: Optional[int] = None
 
 
 class TokenOut(BaseModel):
@@ -62,6 +87,15 @@ class DocenteCreate(BaseModel):
     especialidad: str = Field(default="", max_length=140)
     tarifa_por_hora: float = Field(default=0.0, ge=0, le=100000)
     activo: bool = True
+    email: Optional[EmailStr] = None
+    password: Optional[str] = Field(default=None, min_length=6, max_length=128)
+
+    @field_validator("email", "password", mode="before")
+    @classmethod
+    def _vacio_a_none(cls, v):
+        if isinstance(v, str) and not v.strip():
+            return None
+        return v
 
     @field_validator("nombres", "apellidos")
     @classmethod
@@ -78,6 +112,15 @@ class DocenteUpdate(BaseModel):
     especialidad: Optional[str] = Field(default=None, max_length=140)
     tarifa_por_hora: Optional[float] = Field(default=None, ge=0, le=100000)
     activo: Optional[bool] = None
+    email: Optional[EmailStr] = None
+    password: Optional[str] = Field(default=None, min_length=6, max_length=128)
+
+    @field_validator("email", "password", mode="before")
+    @classmethod
+    def _vacio_a_none(cls, v):
+        if isinstance(v, str) and not v.strip():
+            return None
+        return v
 
     @field_validator("nombres", "apellidos")
     @classmethod
@@ -102,6 +145,9 @@ class DocenteOut(ORMModel):
     tarifa_por_hora: float
     nombre_completo: str
     iniciales: str
+    email: Optional[str] = None
+    rol: str = "DOCENTE"
+    tiene_acceso: bool = False
 
 
 class DocenteScanner(ORMModel):
@@ -335,3 +381,393 @@ class PagoOut(BaseModel):
     resumen: list[PagoDocenteOut] = []
     detalle: list[PagoDetalleOut] = []
     pagos: list[PagoRegistroOut] = []
+
+
+# ---------------------------------------------------------------------------
+# Horarios, Módulos y Asignaciones Docente (Carga Académica y Vacantes)
+# ---------------------------------------------------------------------------
+class HorarioCreate(BaseModel):
+    nombre: str = Field(min_length=2, max_length=80)
+    hora_inicio: time
+    hora_fin: time
+    requiere_acta_recojo: bool = False
+    activo: bool = True
+
+    @model_validator(mode="after")
+    def _orden(self):
+        if self.hora_fin <= self.hora_inicio:
+            raise ValueError("La hora de fin debe ser posterior a la hora de inicio.")
+        return self
+
+
+class HorarioUpdate(BaseModel):
+    nombre: Optional[str] = Field(default=None, min_length=2, max_length=80)
+    hora_inicio: Optional[time] = None
+    hora_fin: Optional[time] = None
+    requiere_acta_recojo: Optional[bool] = None
+    activo: Optional[bool] = None
+
+
+class HorarioOut(ORMModel):
+    id: int
+    nombre: str
+    hora_inicio: time
+    hora_fin: time
+    requiere_acta_recojo: bool = False
+    activo: bool
+    rango_texto: str = ""
+
+
+class ModuloCreate(BaseModel):
+    nombre: str = Field(min_length=2, max_length=100)
+    programa: Programa = "MATEMATICAS"
+    nivel: Nivel = "PRIMARIA"
+    descripcion: str = Field(default="", max_length=255)
+    activo: bool = True
+
+    @model_validator(mode="after")
+    def _nivel_neurokids(self):
+        if self.programa == "NEUROKIDS" and self.nivel != "PRIMARIA":
+            raise ValueError("El programa Neurokids es exclusivo para nivel Primaria.")
+        return self
+
+
+class ModuloUpdate(BaseModel):
+    nombre: Optional[str] = Field(default=None, min_length=2, max_length=100)
+    programa: Optional[Programa] = None
+    nivel: Optional[Nivel] = None
+    descripcion: Optional[str] = Field(default=None, max_length=255)
+    activo: Optional[bool] = None
+
+
+class ModuloOut(ORMModel):
+    id: int
+    nombre: str
+    programa: Programa = "MATEMATICAS"
+    nivel: Nivel
+    descripcion: str
+    activo: bool
+
+
+class AsignacionCreate(BaseModel):
+    docente_id: int = Field(gt=0)
+    modulo_id: int = Field(gt=0)
+    horario_id: int = Field(gt=0)
+    programa: Optional[Programa] = None
+    capacidad_maxima: int = Field(default=20, ge=1, le=200)
+    activo: bool = True
+
+
+class AsignacionUpdate(BaseModel):
+    docente_id: Optional[int] = Field(default=None, gt=0)
+    modulo_id: Optional[int] = Field(default=None, gt=0)
+    horario_id: Optional[int] = Field(default=None, gt=0)
+    programa: Optional[Programa] = None
+    capacidad_maxima: Optional[int] = Field(default=None, ge=1, le=200)
+    activo: Optional[bool] = None
+
+
+class AsignacionOut(ORMModel):
+    id: int
+    docente_id: int
+    docente_nombre: str = ""
+    modulo_id: int
+    modulo_nombre: str = ""
+    programa: Programa = "MATEMATICAS"
+    nivel: Nivel = "PRIMARIA"
+    horario_id: int
+    horario_nombre: str = ""
+    hora_inicio: time
+    hora_fin: time
+    horario_texto: str = ""
+    requiere_acta_recojo: bool = False
+    capacidad_maxima: int
+    matriculados_actuales: int = 0
+    vacantes_disponibles: int = 0
+    semaforo: SemaforoVacante = "VERDE"
+    activo: bool
+
+
+# ---------------------------------------------------------------------------
+# Estudiantes (Matrícula y Control de Pagos)
+# ---------------------------------------------------------------------------
+class EstudianteBase(BaseModel):
+    numero_matricula: Optional[str] = Field(default=None, max_length=32)
+    nombres: str = Field(min_length=2, max_length=120)
+    apellidos: str = Field(min_length=2, max_length=120)
+    programa: Programa = "MATEMATICAS"
+    nivel: Nivel = "PRIMARIA"
+    grado: str = Field(min_length=1, max_length=80)
+    edad: Optional[int] = Field(default=None, ge=1, le=99)
+    adelanto: Decimal = Field(default=Decimal("0.00"), ge=0, le=1000000)
+    saldo: Decimal = Field(default=Decimal("0.00"), ge=0, le=1000000)
+    apoderado_nombre: str = Field(default="", max_length=160)
+    apoderado_telefono: str = Field(default="", max_length=40)
+    fecha_comienzo: date
+    fecha_finalizacion: date
+    docente_id: Optional[int] = Field(default=None, gt=0)
+    asignacion_id: Optional[int] = Field(default=None, gt=0)
+    genera_acta_recojo: Optional[bool] = None
+
+    @field_validator("numero_matricula", mode="before")
+    @classmethod
+    def _mat_limpio(cls, v):
+        if isinstance(v, str):
+            v = v.strip().upper()
+            return v or None
+        return v
+
+    @field_validator("nombres", "apellidos", "grado", "apoderado_nombre", "apoderado_telefono")
+    @classmethod
+    def _texto_limpio(cls, v: str) -> str:
+        return " ".join(str(v or "").split())
+
+    @model_validator(mode="after")
+    def _fechas_y_grado_validos(self):
+        if self.fecha_finalizacion < self.fecha_comienzo:
+            raise ValueError("La fecha de finalización no puede ser anterior a la fecha de comienzo.")
+        if self.programa == "NEUROKIDS" and self.nivel != "PRIMARIA":
+            raise ValueError("El programa Neurokids es exclusivo para nivel Primaria.")
+        permitidos = GRADOS_VALIDOS.get(self.nivel, ())
+        if self.grado not in permitidos:
+            raise ValueError(
+                f"El grado '{self.grado}' no corresponde al nivel {self.nivel}."
+            )
+        return self
+
+
+class EstudianteCreate(EstudianteBase):
+    pass
+
+
+class EstudianteUpdate(BaseModel):
+    numero_matricula: Optional[str] = Field(default=None, max_length=32)
+    nombres: Optional[str] = Field(default=None, min_length=2, max_length=120)
+    apellidos: Optional[str] = Field(default=None, min_length=2, max_length=120)
+    programa: Optional[Programa] = None
+    nivel: Optional[Nivel] = None
+    grado: Optional[str] = Field(default=None, min_length=1, max_length=80)
+    edad: Optional[int] = Field(default=None, ge=1, le=99)
+    adelanto: Optional[Decimal] = Field(default=None, ge=0, le=1000000)
+    saldo: Optional[Decimal] = Field(default=None, ge=0, le=1000000)
+    apoderado_nombre: Optional[str] = Field(default=None, max_length=160)
+    apoderado_telefono: Optional[str] = Field(default=None, max_length=40)
+    fecha_comienzo: Optional[date] = None
+    fecha_finalizacion: Optional[date] = None
+    docente_id: Optional[int] = Field(default=None, gt=0)
+    asignacion_id: Optional[int] = Field(default=None, gt=0)
+    qr_activo: Optional[bool] = None
+    genera_acta_recojo: Optional[bool] = None
+
+    @field_validator("numero_matricula", mode="before")
+    @classmethod
+    def _mat_limpio(cls, v):
+        if isinstance(v, str):
+            v = v.strip().upper()
+            return v or None
+        return v
+
+
+class EstudianteOut(ORMModel):
+    id: int
+    numero_matricula: str
+    nombres: str
+    apellidos: str
+    nombre_completo: str
+    programa: Programa = "MATEMATICAS"
+    nivel: Nivel = "PRIMARIA"
+    grado: str
+    edad: Optional[int] = None
+    adelanto: float
+    saldo: float
+    apoderado_nombre: str
+    apoderado_telefono: str
+    fecha_comienzo: date
+    fecha_finalizacion: date
+    docente_id: Optional[int] = None
+    docente_nombre: str = "Sin asignar"
+    asignacion_id: Optional[int] = None
+    modulo_nombre: str = "Sin módulo"
+    horario_texto: str = "Sin horario"
+    qr_token: str
+    qr_activo: bool
+    genera_acta_recojo: bool = False
+    estado_vigencia: VigenciaQR
+    dias_gracia_restantes: Optional[int] = None
+    permite_escaneo: bool
+    created_at: datetime
+
+
+class EstudiantePortalOut(ORMModel):
+    """Vista del estudiante para el docente (sin datos financieros)."""
+
+    id: int
+    numero_matricula: str
+    nombres: str
+    apellidos: str
+    nombre_completo: str
+    programa: Programa = "MATEMATICAS"
+    nivel: Nivel = "PRIMARIA"
+    grado: str
+    edad: Optional[int] = None
+    fecha_comienzo: date
+    fecha_finalizacion: date
+    docente_id: Optional[int] = None
+    asignacion_id: Optional[int] = None
+    modulo_nombre: str = "Sin módulo"
+    horario_texto: str = "Sin horario"
+    qr_token: str
+    qr_activo: bool
+    estado_vigencia: VigenciaQR
+    dias_gracia_restantes: Optional[int] = None
+    permite_escaneo: bool
+    asistencia_hoy: Optional[EstadoEstudiante] = None
+    total_observaciones: int = 0
+
+
+class EstudianteScannerOut(ORMModel):
+    """Payload mínimo precargado en JS para respuesta < 150 ms."""
+
+    id: int
+    numero_matricula: str
+    nombre_completo: str
+    programa: Programa = "MATEMATICAS"
+    nivel: Nivel = "PRIMARIA"
+    grado: str
+    fecha_comienzo: date
+    fecha_finalizacion: date
+    docente_id: Optional[int] = None
+    asignacion_id: Optional[int] = None
+    modulo_nombre: str = "Sin módulo"
+    horario_texto: str = "Sin horario"
+    qr_token: str
+    qr_activo: bool
+    estado_vigencia: VigenciaQR
+    dias_gracia_restantes: Optional[int] = None
+    permite_escaneo: bool
+
+
+# ---------------------------------------------------------------------------
+# Asistencia de Estudiantes
+# ---------------------------------------------------------------------------
+class EscaneoEstudianteIn(BaseModel):
+    qr_token: str = Field(min_length=4, max_length=120)
+    estado: Literal["PRESENTE", "TARDANZA"] = "PRESENTE"
+    asignacion_id: Optional[int] = Field(default=None, gt=0)
+
+
+class AsistenciaEstudianteManualIn(BaseModel):
+    estudiante_id: int = Field(gt=0)
+    fecha: Optional[date] = None
+    estado: EstadoEstudiante = "PRESENTE"
+    asignacion_id: Optional[int] = Field(default=None, gt=0)
+
+
+class AsistenciaEstudianteOut(ORMModel):
+    id: int
+    estudiante_id: int
+    numero_matricula: str = ""
+    estudiante_nombre: str = ""
+    estudiante_nivel: str = "PRIMARIA"
+    estudiante_grado: str = ""
+    docente_id: Optional[int] = None
+    docente_nombre: str = ""
+    asignacion_id: Optional[int] = None
+    modulo_nombre: str = ""
+    horario_texto: str = ""
+    fecha: date
+    hora_escaneo: Optional[time] = None
+    estado: EstadoEstudiante
+    estado_vigencia: VigenciaQR = "VIGENTE"
+    dias_gracia_restantes: Optional[int] = None
+
+
+class EscaneoEstudianteOut(BaseModel):
+    ok: bool = True
+    mensaje: str
+    aviso: str = ""
+    asistencia: AsistenciaEstudianteOut
+    estudiante: EstudianteScannerOut
+
+
+# ---------------------------------------------------------------------------
+# Exámenes, Calificaciones y Observaciones
+# ---------------------------------------------------------------------------
+class ExamenCreate(BaseModel):
+    titulo: str = Field(min_length=2, max_length=160)
+    descripcion: str = Field(default="", max_length=1000)
+    fecha_evaluacion: date
+    archivo_url: str = Field(default="", max_length=500)
+    asignacion_id: Optional[int] = Field(default=None, gt=0)
+
+    @field_validator("titulo", "descripcion", "archivo_url")
+    @classmethod
+    def _limpiar(cls, v: str) -> str:
+        return str(v or "").strip()
+
+
+class ExamenUpdate(BaseModel):
+    titulo: Optional[str] = Field(default=None, min_length=2, max_length=160)
+    descripcion: Optional[str] = Field(default=None, max_length=1000)
+    fecha_evaluacion: Optional[date] = None
+    archivo_url: Optional[str] = Field(default=None, max_length=500)
+    asignacion_id: Optional[int] = Field(default=None, gt=0)
+
+
+class ExamenOut(ORMModel):
+    id: int
+    docente_id: int
+    docente_nombre: str = ""
+    asignacion_id: Optional[int] = None
+    modulo_nombre: str = ""
+    horario_texto: str = ""
+    titulo: str
+    descripcion: str
+    fecha_evaluacion: date
+    archivo_url: str
+    created_at: datetime
+    total_calificados: int = 0
+
+
+class NotaItemIn(BaseModel):
+    estudiante_id: int = Field(gt=0)
+    nota: Decimal = Field(ge=0, le=100)
+
+
+class CalificacionesLoteIn(BaseModel):
+    notas: list[NotaItemIn] = Field(min_length=1, max_length=200)
+
+
+class CalificacionOut(ORMModel):
+    id: Optional[int] = None
+    examen_id: int
+    estudiante_id: int
+    numero_matricula: str = ""
+    estudiante_nombre: str = ""
+    estudiante_grado: str = ""
+    nota: Optional[float] = None
+    created_at: Optional[datetime] = None
+
+
+class ObservacionCreate(BaseModel):
+    fecha: Optional[date] = None
+    comentario: str = Field(min_length=2, max_length=2000)
+
+    @field_validator("comentario")
+    @classmethod
+    def _limpiar(cls, v: str) -> str:
+        v = v.strip()
+        if len(v) < 2:
+            raise ValueError("El comentario es demasiado corto.")
+        return v
+
+
+class ObservacionOut(ORMModel):
+    id: int
+    estudiante_id: int
+    estudiante_nombre: str = ""
+    docente_id: Optional[int] = None
+    docente_nombre: str = ""
+    fecha: date
+    comentario: str
+    created_at: datetime

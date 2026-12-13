@@ -7,7 +7,7 @@ from collections import OrderedDict
 from datetime import date, datetime, time
 from typing import Iterable
 
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 from openpyxl.chart import BarChart, Reference
 from openpyxl.chart.label import DataLabelList
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -314,6 +314,412 @@ def exportar_asistencias(
     # Hoja de resumen con gráficos de barras (solo si hay datos)
     if filas:
         _hoja_resumen(wb, filas, periodo)
+
+    buffer = io.BytesIO()
+    wb.save(buffer)
+    wb.close()
+    return buffer.getvalue()
+
+
+# ---------------------------------------------------------------------------
+# Estudiantes y Portal Académico (openpyxl en memoria, sin pandas)
+# ---------------------------------------------------------------------------
+_EST_ANCHO = [14, 15, 22, 22, 13, 16, 8, 13, 13, 24, 16, 14, 14, 22, 20, 18, 16, 13, 14]
+_VIG_FILL = {
+    "VIGENTE": PatternFill("solid", fgColor="D1FAE5"),
+    "GRACIA": PatternFill("solid", fgColor="FEF3C7"),
+    "CADUCADO": PatternFill("solid", fgColor="FEE2E2"),
+}
+_VIG_FONT = {
+    "VIGENTE": Font(color="065F46", bold=True, size=11),
+    "GRACIA": Font(color="92400E", bold=True, size=11),
+    "CADUCADO": Font(color="991B1B", bold=True, size=11),
+}
+
+
+def exportar_estudiantes(filas: Iterable[dict], periodo: str = "") -> bytes:
+    """Exporta la matrícula de estudiantes, saldos, vigencia y apoderados."""
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Estudiantes"
+    ws.sheet_view.showGridLines = False
+    cab = _encabezado_hoja(
+        ws,
+        "MATRÍCULA Y SALDOS DE ESTUDIANTES · NEUROCIENCIAS",
+        periodo or "Listado general de estudiantes",
+        19,
+    )
+    columnas = [
+        "Matrícula",
+        "Programa",
+        "Nombres",
+        "Apellidos",
+        "Nivel",
+        "Grado",
+        "Edad",
+        "Adelanto",
+        "Saldo",
+        "Apoderado",
+        "Tel. Apoderado",
+        "Comienzo",
+        "Finalización",
+        "Docente",
+        "Módulo",
+        "Horario",
+        "Estado QR",
+        "Acta Recojo",
+        "Token QR",
+    ]
+    _cabecera(ws, cab, columnas)
+
+    lista = list(filas)
+    for i, f in enumerate(lista):
+        r = cab + 1 + i
+        vig = str(f.get("estado_vigencia") or "VIGENTE").upper()
+        dias_g = f.get("dias_gracia_restantes")
+        etiqueta_vig = (
+            "VIGENTE"
+            if vig == "VIGENTE"
+            else (f"GRACIA ({dias_g}d)" if vig == "GRACIA" and dias_g is not None else "QR CADUCADO")
+        )
+        prog = "Neurokids" if str(f.get("programa") or "").upper() == "NEUROKIDS" else "Matemáticas"
+        valores = [
+            f.get("numero_matricula", ""),
+            prog,
+            f.get("nombres", ""),
+            f.get("apellidos", ""),
+            f.get("nivel", "PRIMARIA"),
+            f.get("grado", ""),
+            f.get("edad") if f.get("edad") is not None else "",
+            float(f.get("adelanto", 0) or 0),
+            float(f.get("saldo", 0) or 0),
+            f.get("apoderado_nombre", ""),
+            f.get("apoderado_telefono", ""),
+            _fmt(f.get("fecha_comienzo"), "fecha"),
+            _fmt(f.get("fecha_finalizacion"), "fecha"),
+            f.get("docente_nombre", "Sin asignar"),
+            f.get("modulo_nombre", "Sin módulo"),
+            f.get("horario_texto", "Sin horario"),
+            etiqueta_vig,
+            "Sí" if f.get("genera_acta_recojo") else "No",
+            f.get("qr_token", ""),
+        ]
+        for col, valor in enumerate(valores, start=1):
+            celda = ws.cell(row=r, column=col, value=valor)
+            celda.border = _BORDE
+            celda.alignment = Alignment(
+                horizontal="center" if col in (1, 2, 5, 7, 11, 12, 13, 16, 17, 18, 19) else "left",
+                vertical="center",
+            )
+            if i % 2 == 1 and col != 17:
+                celda.fill = _ZEBRA
+            if col in (8, 9):
+                celda.number_format = _PAGO_MONEY
+                celda.alignment = Alignment(horizontal="right", vertical="center")
+        c_vig = ws.cell(row=r, column=17)
+        c_vig.fill = _VIG_FILL.get(vig, _ZEBRA)
+        c_vig.font = _VIG_FONT.get(vig, Font(size=11))
+        ws.row_dimensions[r].height = 20
+
+    if lista:
+        r = cab + 1 + len(lista)
+        total_adelanto = sum(float(x.get("adelanto", 0) or 0) for x in lista)
+        total_saldo = sum(float(x.get("saldo", 0) or 0) for x in lista)
+        for col in range(1, 20):
+            celda = ws.cell(row=r, column=col)
+            celda.fill = PatternFill("solid", fgColor="E2E8F0")
+            celda.border = _BORDE
+            celda.font = Font(bold=True, size=11, color="0F172A")
+        ws.cell(row=r, column=1, value=f"TOTAL ({len(lista)})")
+        c_ad = ws.cell(row=r, column=8, value=total_adelanto)
+        c_ad.number_format = _PAGO_MONEY
+        c_ad.alignment = Alignment(horizontal="right", vertical="center")
+        c_sa = ws.cell(row=r, column=9, value=total_saldo)
+        c_sa.number_format = _PAGO_MONEY
+        c_sa.alignment = Alignment(horizontal="right", vertical="center")
+
+    for i, ancho in enumerate(_EST_ANCHO, start=1):
+        ws.column_dimensions[get_column_letter(i)].width = ancho
+    ws.freeze_panes = ws.cell(row=cab + 1, column=1)
+    if lista:
+        ws.auto_filter.ref = f"A{cab}:S{cab + len(lista)}"
+
+    buffer = io.BytesIO()
+    wb.save(buffer)
+    wb.close()
+    return buffer.getvalue()
+
+
+def plantilla_importar_estudiantes() -> bytes:
+    """Plantilla .xlsx para importación masiva de estudiantes."""
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Plantilla"
+    columnas = [
+        "numero_matricula",
+        "programa",
+        "nombres",
+        "apellidos",
+        "nivel",
+        "grado",
+        "edad",
+        "adelanto",
+        "saldo",
+        "apoderado_nombre",
+        "apoderado_telefono",
+        "fecha_comienzo",
+        "fecha_finalizacion",
+        "docente_nombre",
+    ]
+    _cabecera(ws, 1, columnas)
+    ejemplo = [
+        "MAT-0001",
+        "MATEMATICAS",
+        "Lucia Fernanda",
+        "Torres Vega",
+        "PRIMARIA",
+        "4° Primaria",
+        10,
+        150.00,
+        100.00,
+        "Carlos Torres",
+        "987654321",
+        date.today().strftime("%Y-%m-%d"),
+        date.today().replace(day=28).strftime("%Y-%m-%d"),
+        "",
+    ]
+    for col, val in enumerate(ejemplo, start=1):
+        c = ws.cell(row=2, column=col, value=val)
+        c.border = _BORDE
+    for i in range(1, 15):
+        ws.column_dimensions[get_column_letter(i)].width = 20
+    buffer = io.BytesIO()
+    wb.save(buffer)
+    wb.close()
+    return buffer.getvalue()
+
+
+def _normalizar_col(texto) -> str:
+    import unicodedata
+
+    raw = unicodedata.normalize("NFKD", str(texto or ""))
+    raw = "".join(c for c in raw if not unicodedata.combining(c))
+    return "_".join(raw.lower().strip().replace(".", "").replace("/", "_").split())
+
+
+def leer_estudiantes_excel(contenido: bytes) -> list[dict]:
+    """Lee un .xlsx en modo read_only (bajo consumo de RAM) y devuelve filas dict."""
+    wb = load_workbook(io.BytesIO(contenido), read_only=True, data_only=True)
+    try:
+        ws = wb.active
+        filas_iter = ws.iter_rows(values_only=True)
+        try:
+            primera = next(filas_iter)
+        except StopIteration:
+            return []
+
+        # Detectar si la fila 1 es título decorativo y buscar cabecera real
+        headers_raw = [_normalizar_col(c) for c in primera]
+        if "nombres" not in headers_raw and "apellidos" not in headers_raw:
+            encontrada = None
+            for _ in range(5):
+                try:
+                    cand = next(filas_iter)
+                except StopIteration:
+                    break
+                cand_norm = [_normalizar_col(c) for c in cand]
+                if "nombres" in cand_norm or "apellidos" in cand_norm:
+                    encontrada = cand_norm
+                    break
+            if encontrada is None:
+                raise ValueError(
+                    "El archivo Excel debe incluir encabezados con 'nombres' y 'apellidos'."
+                )
+            headers = encontrada
+        else:
+            headers = headers_raw
+
+        alias = {
+            "matricula": "numero_matricula",
+            "n_matricula": "numero_matricula",
+            "nro_matricula": "numero_matricula",
+            "numero": "numero_matricula",
+            "codigo": "numero_matricula",
+            "apoderado": "apoderado_nombre",
+            "telefono": "apoderado_telefono",
+            "tel_apoderado": "apoderado_telefono",
+            "telefono_apoderado": "apoderado_telefono",
+            "comienzo": "fecha_comienzo",
+            "inicio": "fecha_comienzo",
+            "fecha_inicio": "fecha_comienzo",
+            "finalizacion": "fecha_finalizacion",
+            "fin": "fecha_finalizacion",
+            "fecha_fin": "fecha_finalizacion",
+            "docente": "docente_nombre",
+            "docente_asignado": "docente_nombre",
+            "profesor": "docente_nombre",
+            "programa_academico": "programa",
+            "acta_recojo": "genera_acta_recojo",
+            "acta_de_recojo": "genera_acta_recojo",
+        }
+        cols = [alias.get(h, h) for h in headers]
+
+        resultados: list[dict] = []
+        for idx, row in enumerate(filas_iter, start=2):
+            if not row or all(v is None or str(v).strip() == "" for v in row):
+                continue
+            item: dict = {"_fila": idx}
+            for col_name, val in zip(cols, row):
+                if col_name:
+                    item[col_name] = val
+            if str(item.get("numero_matricula") or "").upper().startswith("TOTAL"):
+                continue
+            if item.get("nombres") or item.get("apellidos"):
+                resultados.append(item)
+        return resultados
+    finally:
+        wb.close()
+
+
+def exportar_grupo_docente(
+    docente_nombre: str,
+    estudiantes: list[dict],
+    asistencias: list[dict],
+    examenes: list[dict],
+    calificaciones: list[dict],
+    periodo: str = "",
+) -> bytes:
+    """Exporta lista de alumnos, asistencias y notas del grupo a un .xlsx."""
+    wb = Workbook()
+
+    # --- Hoja 1: Asistencias de Alumnos ---
+    ws1 = wb.active
+    ws1.title = "Asistencias"
+    ws1.sheet_view.showGridLines = False
+    cab1 = _encabezado_hoja(
+        ws1,
+        f"ASISTENCIA DE ALUMNOS · {docente_nombre.upper()}",
+        periodo or "Registro del grupo",
+        6,
+    )
+    _cabecera(ws1, cab1, ["Fecha", "Matrícula", "Estudiante", "Grado", "Hora Escaneo", "Estado"])
+    for i, a in enumerate(asistencias):
+        r = cab1 + 1 + i
+        est = str(a.get("estado") or "").upper()
+        valores = [
+            _fmt(a.get("fecha"), "fecha"),
+            a.get("numero_matricula", ""),
+            a.get("estudiante_nombre", ""),
+            a.get("estudiante_grado", ""),
+            _fmt(a.get("hora_escaneo"), "hora") or "—",
+            est,
+        ]
+        for col, val in enumerate(valores, start=1):
+            c = ws1.cell(row=r, column=col, value=val)
+            c.border = _BORDE
+            c.alignment = Alignment(
+                horizontal="center" if col in (1, 2, 5, 6) else "left", vertical="center"
+            )
+            if i % 2 == 1 and col != 6:
+                c.fill = _ZEBRA
+        c_est = ws1.cell(row=r, column=6)
+        if est == "PRESENTE":
+            c_est.fill = _PUNTUAL_FILL
+            c_est.font = _PUNTUAL_FONT
+        elif est == "TARDANZA":
+            c_est.fill = _TARDE_FILL
+            c_est.font = _TARDE_FONT
+        else:
+            c_est.fill = _VIG_FILL["CADUCADO"]
+            c_est.font = _VIG_FONT["CADUCADO"]
+        ws1.row_dimensions[r].height = 20
+    for i, w in enumerate((14, 14, 34, 16, 15, 14), start=1):
+        ws1.column_dimensions[get_column_letter(i)].width = w
+    ws1.freeze_panes = ws1.cell(row=cab1 + 1, column=1)
+
+    # --- Hoja 2: Calificaciones ---
+    ws2 = wb.create_sheet("Calificaciones")
+    ws2.sheet_view.showGridLines = False
+    total_cols = 4 + len(examenes)
+    cab2 = _encabezado_hoja(
+        ws2,
+        f"CALIFICACIONES · {docente_nombre.upper()}",
+        periodo or "Notas por evaluación",
+        max(total_cols, 4),
+    )
+    headers_notas = ["Matrícula", "Estudiante", "Grado"] + [
+        f"{ex.get('titulo', 'Examen')} ({_fmt(ex.get('fecha_evaluacion'), 'fecha')})"
+        for ex in examenes
+    ] + ["Promedio"]
+    _cabecera(ws2, cab2, headers_notas)
+
+    notas_map: dict[tuple[int, int], float] = {}
+    for cal in calificaciones:
+        if cal.get("nota") is not None:
+            notas_map[(int(cal["estudiante_id"]), int(cal["examen_id"]))] = float(cal["nota"])
+
+    for i, est in enumerate(estudiantes):
+        r = cab2 + 1 + i
+        eid = int(est["id"])
+        notas_fila = []
+        row_vals = [est.get("numero_matricula", ""), est.get("nombre_completo", ""), est.get("grado", "")]
+        for ex in examenes:
+            val = notas_map.get((eid, int(ex["id"])))
+            if val is not None:
+                notas_fila.append(val)
+                row_vals.append(val)
+            else:
+                row_vals.append("—")
+        prom = round(sum(notas_fila) / len(notas_fila), 2) if notas_fila else "—"
+        row_vals.append(prom)
+        for col, val in enumerate(row_vals, start=1):
+            c = ws2.cell(row=r, column=col, value=val)
+            c.border = _BORDE
+            c.alignment = Alignment(
+                horizontal="left" if col == 2 else "center", vertical="center"
+            )
+            if isinstance(val, float):
+                c.number_format = "0.00"
+            if i % 2 == 1:
+                c.fill = _ZEBRA
+        ws2.row_dimensions[r].height = 20
+
+    ws2.column_dimensions["A"].width = 14
+    ws2.column_dimensions["B"].width = 34
+    ws2.column_dimensions["C"].width = 16
+    for idx_ex in range(4, 4 + len(examenes) + 1):
+        ws2.column_dimensions[get_column_letter(idx_ex)].width = 20
+    ws2.freeze_panes = ws2.cell(row=cab2 + 1, column=1)
+
+    # --- Hoja 3: Alumnos del grupo ---
+    ws3 = wb.create_sheet("Alumnos")
+    ws3.sheet_view.showGridLines = False
+    cab3 = _encabezado_hoja(ws3, f"MIS ALUMNOS · {docente_nombre.upper()}", "Listado asignado", 6)
+    _cabecera(ws3, cab3, ["Matrícula", "Estudiante", "Grado", "Comienzo", "Finalización", "Vigencia QR"])
+    for i, est in enumerate(estudiantes):
+        r = cab3 + 1 + i
+        vig = str(est.get("estado_vigencia") or "VIGENTE").upper()
+        valores = [
+            est.get("numero_matricula", ""),
+            est.get("nombre_completo", ""),
+            est.get("grado", ""),
+            _fmt(est.get("fecha_comienzo"), "fecha"),
+            _fmt(est.get("fecha_finalizacion"), "fecha"),
+            vig,
+        ]
+        for col, val in enumerate(valores, start=1):
+            c = ws3.cell(row=r, column=col, value=val)
+            c.border = _BORDE
+            c.alignment = Alignment(horizontal="left" if col == 2 else "center", vertical="center")
+            if i % 2 == 1 and col != 6:
+                c.fill = _ZEBRA
+        c_v = ws3.cell(row=r, column=6)
+        c_v.fill = _VIG_FILL.get(vig, _ZEBRA)
+        c_v.font = _VIG_FONT.get(vig, Font(size=11))
+        ws3.row_dimensions[r].height = 20
+    for i, w in enumerate((14, 34, 16, 14, 14, 15), start=1):
+        ws3.column_dimensions[get_column_letter(i)].width = w
+    ws3.freeze_panes = ws3.cell(row=cab3 + 1, column=1)
 
     buffer = io.BytesIO()
     wb.save(buffer)
@@ -679,6 +1085,412 @@ def exportar_pagos(
     ws3.freeze_panes = ws3.cell(row=cab3 + 1, column=1)
     if filas_pagos:
         ws3.auto_filter.ref = f"A{cab3}:I{cab3 + len(filas_pagos)}"
+
+    buffer = io.BytesIO()
+    wb.save(buffer)
+    wb.close()
+    return buffer.getvalue()
+
+
+# ---------------------------------------------------------------------------
+# Estudiantes y Portal Académico (openpyxl en memoria, sin pandas)
+# ---------------------------------------------------------------------------
+_EST_ANCHO = [14, 15, 22, 22, 13, 16, 8, 13, 13, 24, 16, 14, 14, 22, 20, 18, 16, 13, 14]
+_VIG_FILL = {
+    "VIGENTE": PatternFill("solid", fgColor="D1FAE5"),
+    "GRACIA": PatternFill("solid", fgColor="FEF3C7"),
+    "CADUCADO": PatternFill("solid", fgColor="FEE2E2"),
+}
+_VIG_FONT = {
+    "VIGENTE": Font(color="065F46", bold=True, size=11),
+    "GRACIA": Font(color="92400E", bold=True, size=11),
+    "CADUCADO": Font(color="991B1B", bold=True, size=11),
+}
+
+
+def exportar_estudiantes(filas: Iterable[dict], periodo: str = "") -> bytes:
+    """Exporta la matrícula de estudiantes, saldos, vigencia y apoderados."""
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Estudiantes"
+    ws.sheet_view.showGridLines = False
+    cab = _encabezado_hoja(
+        ws,
+        "MATRÍCULA Y SALDOS DE ESTUDIANTES · NEUROCIENCIAS",
+        periodo or "Listado general de estudiantes",
+        19,
+    )
+    columnas = [
+        "Matrícula",
+        "Programa",
+        "Nombres",
+        "Apellidos",
+        "Nivel",
+        "Grado",
+        "Edad",
+        "Adelanto",
+        "Saldo",
+        "Apoderado",
+        "Tel. Apoderado",
+        "Comienzo",
+        "Finalización",
+        "Docente",
+        "Módulo",
+        "Horario",
+        "Estado QR",
+        "Acta Recojo",
+        "Token QR",
+    ]
+    _cabecera(ws, cab, columnas)
+
+    lista = list(filas)
+    for i, f in enumerate(lista):
+        r = cab + 1 + i
+        vig = str(f.get("estado_vigencia") or "VIGENTE").upper()
+        dias_g = f.get("dias_gracia_restantes")
+        etiqueta_vig = (
+            "VIGENTE"
+            if vig == "VIGENTE"
+            else (f"GRACIA ({dias_g}d)" if vig == "GRACIA" and dias_g is not None else "QR CADUCADO")
+        )
+        prog = "Neurokids" if str(f.get("programa") or "").upper() == "NEUROKIDS" else "Matemáticas"
+        valores = [
+            f.get("numero_matricula", ""),
+            prog,
+            f.get("nombres", ""),
+            f.get("apellidos", ""),
+            f.get("nivel", "PRIMARIA"),
+            f.get("grado", ""),
+            f.get("edad") if f.get("edad") is not None else "",
+            float(f.get("adelanto", 0) or 0),
+            float(f.get("saldo", 0) or 0),
+            f.get("apoderado_nombre", ""),
+            f.get("apoderado_telefono", ""),
+            _fmt(f.get("fecha_comienzo"), "fecha"),
+            _fmt(f.get("fecha_finalizacion"), "fecha"),
+            f.get("docente_nombre", "Sin asignar"),
+            f.get("modulo_nombre", "Sin módulo"),
+            f.get("horario_texto", "Sin horario"),
+            etiqueta_vig,
+            "Sí" if f.get("genera_acta_recojo") else "No",
+            f.get("qr_token", ""),
+        ]
+        for col, valor in enumerate(valores, start=1):
+            celda = ws.cell(row=r, column=col, value=valor)
+            celda.border = _BORDE
+            celda.alignment = Alignment(
+                horizontal="center" if col in (1, 2, 5, 7, 11, 12, 13, 16, 17, 18, 19) else "left",
+                vertical="center",
+            )
+            if i % 2 == 1 and col != 17:
+                celda.fill = _ZEBRA
+            if col in (8, 9):
+                celda.number_format = _PAGO_MONEY
+                celda.alignment = Alignment(horizontal="right", vertical="center")
+        c_vig = ws.cell(row=r, column=17)
+        c_vig.fill = _VIG_FILL.get(vig, _ZEBRA)
+        c_vig.font = _VIG_FONT.get(vig, Font(size=11))
+        ws.row_dimensions[r].height = 20
+
+    if lista:
+        r = cab + 1 + len(lista)
+        total_adelanto = sum(float(x.get("adelanto", 0) or 0) for x in lista)
+        total_saldo = sum(float(x.get("saldo", 0) or 0) for x in lista)
+        for col in range(1, 20):
+            celda = ws.cell(row=r, column=col)
+            celda.fill = PatternFill("solid", fgColor="E2E8F0")
+            celda.border = _BORDE
+            celda.font = Font(bold=True, size=11, color="0F172A")
+        ws.cell(row=r, column=1, value=f"TOTAL ({len(lista)})")
+        c_ad = ws.cell(row=r, column=8, value=total_adelanto)
+        c_ad.number_format = _PAGO_MONEY
+        c_ad.alignment = Alignment(horizontal="right", vertical="center")
+        c_sa = ws.cell(row=r, column=9, value=total_saldo)
+        c_sa.number_format = _PAGO_MONEY
+        c_sa.alignment = Alignment(horizontal="right", vertical="center")
+
+    for i, ancho in enumerate(_EST_ANCHO, start=1):
+        ws.column_dimensions[get_column_letter(i)].width = ancho
+    ws.freeze_panes = ws.cell(row=cab + 1, column=1)
+    if lista:
+        ws.auto_filter.ref = f"A{cab}:S{cab + len(lista)}"
+
+    buffer = io.BytesIO()
+    wb.save(buffer)
+    wb.close()
+    return buffer.getvalue()
+
+
+def plantilla_importar_estudiantes() -> bytes:
+    """Plantilla .xlsx para importación masiva de estudiantes."""
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Plantilla"
+    columnas = [
+        "numero_matricula",
+        "programa",
+        "nombres",
+        "apellidos",
+        "nivel",
+        "grado",
+        "edad",
+        "adelanto",
+        "saldo",
+        "apoderado_nombre",
+        "apoderado_telefono",
+        "fecha_comienzo",
+        "fecha_finalizacion",
+        "docente_nombre",
+    ]
+    _cabecera(ws, 1, columnas)
+    ejemplo = [
+        "MAT-0001",
+        "MATEMATICAS",
+        "Lucia Fernanda",
+        "Torres Vega",
+        "PRIMARIA",
+        "4° Primaria",
+        10,
+        150.00,
+        100.00,
+        "Carlos Torres",
+        "987654321",
+        date.today().strftime("%Y-%m-%d"),
+        date.today().replace(day=28).strftime("%Y-%m-%d"),
+        "",
+    ]
+    for col, val in enumerate(ejemplo, start=1):
+        c = ws.cell(row=2, column=col, value=val)
+        c.border = _BORDE
+    for i in range(1, 15):
+        ws.column_dimensions[get_column_letter(i)].width = 20
+    buffer = io.BytesIO()
+    wb.save(buffer)
+    wb.close()
+    return buffer.getvalue()
+
+
+def _normalizar_col(texto) -> str:
+    import unicodedata
+
+    raw = unicodedata.normalize("NFKD", str(texto or ""))
+    raw = "".join(c for c in raw if not unicodedata.combining(c))
+    return "_".join(raw.lower().strip().replace(".", "").replace("/", "_").split())
+
+
+def leer_estudiantes_excel(contenido: bytes) -> list[dict]:
+    """Lee un .xlsx en modo read_only (bajo consumo de RAM) y devuelve filas dict."""
+    wb = load_workbook(io.BytesIO(contenido), read_only=True, data_only=True)
+    try:
+        ws = wb.active
+        filas_iter = ws.iter_rows(values_only=True)
+        try:
+            primera = next(filas_iter)
+        except StopIteration:
+            return []
+
+        # Detectar si la fila 1 es título decorativo y buscar cabecera real
+        headers_raw = [_normalizar_col(c) for c in primera]
+        if "nombres" not in headers_raw and "apellidos" not in headers_raw:
+            encontrada = None
+            for _ in range(5):
+                try:
+                    cand = next(filas_iter)
+                except StopIteration:
+                    break
+                cand_norm = [_normalizar_col(c) for c in cand]
+                if "nombres" in cand_norm or "apellidos" in cand_norm:
+                    encontrada = cand_norm
+                    break
+            if encontrada is None:
+                raise ValueError(
+                    "El archivo Excel debe incluir encabezados con 'nombres' y 'apellidos'."
+                )
+            headers = encontrada
+        else:
+            headers = headers_raw
+
+        alias = {
+            "matricula": "numero_matricula",
+            "n_matricula": "numero_matricula",
+            "nro_matricula": "numero_matricula",
+            "numero": "numero_matricula",
+            "codigo": "numero_matricula",
+            "apoderado": "apoderado_nombre",
+            "telefono": "apoderado_telefono",
+            "tel_apoderado": "apoderado_telefono",
+            "telefono_apoderado": "apoderado_telefono",
+            "comienzo": "fecha_comienzo",
+            "inicio": "fecha_comienzo",
+            "fecha_inicio": "fecha_comienzo",
+            "finalizacion": "fecha_finalizacion",
+            "fin": "fecha_finalizacion",
+            "fecha_fin": "fecha_finalizacion",
+            "docente": "docente_nombre",
+            "docente_asignado": "docente_nombre",
+            "profesor": "docente_nombre",
+            "programa_academico": "programa",
+            "acta_recojo": "genera_acta_recojo",
+            "acta_de_recojo": "genera_acta_recojo",
+        }
+        cols = [alias.get(h, h) for h in headers]
+
+        resultados: list[dict] = []
+        for idx, row in enumerate(filas_iter, start=2):
+            if not row or all(v is None or str(v).strip() == "" for v in row):
+                continue
+            item: dict = {"_fila": idx}
+            for col_name, val in zip(cols, row):
+                if col_name:
+                    item[col_name] = val
+            if str(item.get("numero_matricula") or "").upper().startswith("TOTAL"):
+                continue
+            if item.get("nombres") or item.get("apellidos"):
+                resultados.append(item)
+        return resultados
+    finally:
+        wb.close()
+
+
+def exportar_grupo_docente(
+    docente_nombre: str,
+    estudiantes: list[dict],
+    asistencias: list[dict],
+    examenes: list[dict],
+    calificaciones: list[dict],
+    periodo: str = "",
+) -> bytes:
+    """Exporta lista de alumnos, asistencias y notas del grupo a un .xlsx."""
+    wb = Workbook()
+
+    # --- Hoja 1: Asistencias de Alumnos ---
+    ws1 = wb.active
+    ws1.title = "Asistencias"
+    ws1.sheet_view.showGridLines = False
+    cab1 = _encabezado_hoja(
+        ws1,
+        f"ASISTENCIA DE ALUMNOS · {docente_nombre.upper()}",
+        periodo or "Registro del grupo",
+        6,
+    )
+    _cabecera(ws1, cab1, ["Fecha", "Matrícula", "Estudiante", "Grado", "Hora Escaneo", "Estado"])
+    for i, a in enumerate(asistencias):
+        r = cab1 + 1 + i
+        est = str(a.get("estado") or "").upper()
+        valores = [
+            _fmt(a.get("fecha"), "fecha"),
+            a.get("numero_matricula", ""),
+            a.get("estudiante_nombre", ""),
+            a.get("estudiante_grado", ""),
+            _fmt(a.get("hora_escaneo"), "hora") or "—",
+            est,
+        ]
+        for col, val in enumerate(valores, start=1):
+            c = ws1.cell(row=r, column=col, value=val)
+            c.border = _BORDE
+            c.alignment = Alignment(
+                horizontal="center" if col in (1, 2, 5, 6) else "left", vertical="center"
+            )
+            if i % 2 == 1 and col != 6:
+                c.fill = _ZEBRA
+        c_est = ws1.cell(row=r, column=6)
+        if est == "PRESENTE":
+            c_est.fill = _PUNTUAL_FILL
+            c_est.font = _PUNTUAL_FONT
+        elif est == "TARDANZA":
+            c_est.fill = _TARDE_FILL
+            c_est.font = _TARDE_FONT
+        else:
+            c_est.fill = _VIG_FILL["CADUCADO"]
+            c_est.font = _VIG_FONT["CADUCADO"]
+        ws1.row_dimensions[r].height = 20
+    for i, w in enumerate((14, 14, 34, 16, 15, 14), start=1):
+        ws1.column_dimensions[get_column_letter(i)].width = w
+    ws1.freeze_panes = ws1.cell(row=cab1 + 1, column=1)
+
+    # --- Hoja 2: Calificaciones ---
+    ws2 = wb.create_sheet("Calificaciones")
+    ws2.sheet_view.showGridLines = False
+    total_cols = 4 + len(examenes)
+    cab2 = _encabezado_hoja(
+        ws2,
+        f"CALIFICACIONES · {docente_nombre.upper()}",
+        periodo or "Notas por evaluación",
+        max(total_cols, 4),
+    )
+    headers_notas = ["Matrícula", "Estudiante", "Grado"] + [
+        f"{ex.get('titulo', 'Examen')} ({_fmt(ex.get('fecha_evaluacion'), 'fecha')})"
+        for ex in examenes
+    ] + ["Promedio"]
+    _cabecera(ws2, cab2, headers_notas)
+
+    notas_map: dict[tuple[int, int], float] = {}
+    for cal in calificaciones:
+        if cal.get("nota") is not None:
+            notas_map[(int(cal["estudiante_id"]), int(cal["examen_id"]))] = float(cal["nota"])
+
+    for i, est in enumerate(estudiantes):
+        r = cab2 + 1 + i
+        eid = int(est["id"])
+        notas_fila = []
+        row_vals = [est.get("numero_matricula", ""), est.get("nombre_completo", ""), est.get("grado", "")]
+        for ex in examenes:
+            val = notas_map.get((eid, int(ex["id"])))
+            if val is not None:
+                notas_fila.append(val)
+                row_vals.append(val)
+            else:
+                row_vals.append("—")
+        prom = round(sum(notas_fila) / len(notas_fila), 2) if notas_fila else "—"
+        row_vals.append(prom)
+        for col, val in enumerate(row_vals, start=1):
+            c = ws2.cell(row=r, column=col, value=val)
+            c.border = _BORDE
+            c.alignment = Alignment(
+                horizontal="left" if col == 2 else "center", vertical="center"
+            )
+            if isinstance(val, float):
+                c.number_format = "0.00"
+            if i % 2 == 1:
+                c.fill = _ZEBRA
+        ws2.row_dimensions[r].height = 20
+
+    ws2.column_dimensions["A"].width = 14
+    ws2.column_dimensions["B"].width = 34
+    ws2.column_dimensions["C"].width = 16
+    for idx_ex in range(4, 4 + len(examenes) + 1):
+        ws2.column_dimensions[get_column_letter(idx_ex)].width = 20
+    ws2.freeze_panes = ws2.cell(row=cab2 + 1, column=1)
+
+    # --- Hoja 3: Alumnos del grupo ---
+    ws3 = wb.create_sheet("Alumnos")
+    ws3.sheet_view.showGridLines = False
+    cab3 = _encabezado_hoja(ws3, f"MIS ALUMNOS · {docente_nombre.upper()}", "Listado asignado", 6)
+    _cabecera(ws3, cab3, ["Matrícula", "Estudiante", "Grado", "Comienzo", "Finalización", "Vigencia QR"])
+    for i, est in enumerate(estudiantes):
+        r = cab3 + 1 + i
+        vig = str(est.get("estado_vigencia") or "VIGENTE").upper()
+        valores = [
+            est.get("numero_matricula", ""),
+            est.get("nombre_completo", ""),
+            est.get("grado", ""),
+            _fmt(est.get("fecha_comienzo"), "fecha"),
+            _fmt(est.get("fecha_finalizacion"), "fecha"),
+            vig,
+        ]
+        for col, val in enumerate(valores, start=1):
+            c = ws3.cell(row=r, column=col, value=val)
+            c.border = _BORDE
+            c.alignment = Alignment(horizontal="left" if col == 2 else "center", vertical="center")
+            if i % 2 == 1 and col != 6:
+                c.fill = _ZEBRA
+        c_v = ws3.cell(row=r, column=6)
+        c_v.fill = _VIG_FILL.get(vig, _ZEBRA)
+        c_v.font = _VIG_FONT.get(vig, Font(size=11))
+        ws3.row_dimensions[r].height = 20
+    for i, w in enumerate((14, 34, 16, 14, 14, 15), start=1):
+        ws3.column_dimensions[get_column_letter(i)].width = w
+    ws3.freeze_panes = ws3.cell(row=cab3 + 1, column=1)
 
     buffer = io.BytesIO()
     wb.save(buffer)

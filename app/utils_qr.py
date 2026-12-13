@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import io
 import os
 import secrets
 import string
@@ -75,6 +76,12 @@ def nuevo_qr_token() -> str:
     """DOC- + 8 caracteres alfanuméricos sin caracteres ambiguos (0/O, 1/I/L)."""
     alfabeto = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
     return "DOC-" + "".join(secrets.choice(alfabeto) for _ in range(8))
+
+
+def nuevo_qr_token_estudiante() -> str:
+    """EST- + 8 caracteres alfanuméricos sin caracteres ambiguos (0/O, 1/I/L)."""
+    alfabeto = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+    return "EST-" + "".join(secrets.choice(alfabeto) for _ in range(8))
 
 
 def vigencia_qr(anios: int = 1) -> date:
@@ -337,6 +344,177 @@ def generar_credencial(docente, guardar_en: Path | None = None) -> Path:
     destino.parent.mkdir(parents=True, exist_ok=True)
     lienzo.save(destino, format="PNG", optimize=True)
     return destino
+
+
+def generar_credencial_estudiante_bytes(
+    estudiante,
+    estado_vigencia: str = "VIGENTE",
+    dias_gracia: int | None = None,
+) -> bytes:
+    """Genera al vuelo en memoria (BytesIO) la credencial PNG del estudiante.
+
+    Privacidad: el código QR codifica ÚNICAMENTE `estudiante.qr_token` (nunca
+    datos financieros ni teléfono del apoderado).
+    """
+    ancho, alto = 900, 1420
+    lienzo = Image.new("RGB", (ancho, alto), COL_FONDO)
+    d = ImageDraw.Draw(lienzo)
+
+    # Cabecera sobria
+    d.rectangle([0, 0, ancho, 165], fill=COL_TINTA)
+    logo_path = IMG_DIR / "logo.png"
+    if logo_path.exists():
+        try:
+            with Image.open(logo_path) as raw_logo:
+                logo = raw_logo.convert("RGBA")
+                alto_logo = 58
+                ancho_logo = int(logo.width * alto_logo / logo.height)
+                logo = logo.resize((ancho_logo, alto_logo), Image.LANCZOS)
+                lienzo.paste(logo, ((ancho - ancho_logo) // 2, 16), mask=logo.split()[3])
+        except Exception:  # noqa: BLE001
+            pass
+    d.rectangle([0, 165, ancho, 174], fill=COL_ACENTO)
+    _centrado(d, "NEUROCIENCIAS", _fuente(34, negrita=True), 82, COL_BLANCO, ancho=ancho)
+    _centrado(d, "Credencial Estudiantil", _fuente(20), 124, "#94a3b8", ancho=ancho)
+
+    # Matrícula y estado
+    y = 204
+    _centrado(
+        d,
+        f"MATRICULA: {getattr(estudiante, 'numero_matricula', '')}",
+        _fuente(22, negrita=True),
+        y,
+        COL_ACENTO,
+        ancho=ancho,
+    )
+    y += 42
+
+    # Nombre completo del estudiante
+    f_nombre = _fuente(42, negrita=True)
+    for linea in _envolver(d, estudiante.nombre_completo.upper(), f_nombre, ancho - 100, 2):
+        _centrado(d, linea, f_nombre, y, COL_TINTA, ancho=ancho)
+        y += 52
+
+    y += 6
+    programa = (getattr(estudiante, "programa", "") or "MATEMATICAS").strip().upper()
+    prog_lbl = "NEUROKIDS" if programa == "NEUROKIDS" else "MATEMÁTICAS"
+    nivel = (getattr(estudiante, "nivel", "") or "PRIMARIA").strip().upper()
+    grado = (getattr(estudiante, "grado", "") or "Estudiante").strip()
+    f_sub = _fuente(25, negrita=True)
+    _centrado(
+        d,
+        _texto_ajustado(d, f"{prog_lbl} · {nivel} · {grado}", f_sub, ancho - 100),
+        f_sub,
+        y,
+        "#334155",
+        ancho=ancho,
+    )
+    y += 40
+
+    modulo_nombre = getattr(estudiante, "modulo_nombre", None) or "Sin módulo"
+    horario_texto = getattr(estudiante, "horario_texto", None) or "Sin horario"
+    _centrado(
+        d,
+        _texto_ajustado(d, f"{modulo_nombre} | {horario_texto}", _fuente(23, negrita=True), ancho - 100),
+        _fuente(23, negrita=True),
+        y,
+        COL_ACENTO,
+        ancho=ancho,
+    )
+    y += 34
+
+    docente_nombre = getattr(estudiante, "docente_nombre", None) or "Sin asignar"
+    _centrado(
+        d,
+        _texto_ajustado(d, f"Docente: {docente_nombre}", _fuente(22), ancho - 100),
+        _fuente(22),
+        y,
+        COL_GRIS,
+        ancho=ancho,
+    )
+    y += 44
+
+    # Caja de fechas de vigencia
+    caja_x, caja_w, caja_h = 80, ancho - 160, 118
+    d.rounded_rectangle(
+        [caja_x, y, caja_x + caja_w, y + caja_h],
+        radius=16,
+        fill=COL_BLANCO,
+        outline="#cbd5e1",
+        width=2,
+    )
+    f_lbl = _fuente(18, negrita=True)
+    f_val = _fuente(26, negrita=True)
+    col_izq = caja_x + caja_w // 4
+    col_der = caja_x + (3 * caja_w) // 4
+
+    def _texto_col(texto: str, fuente, cx: int, cy: int, color: str) -> None:
+        bbox = d.textbbox((0, 0), texto, font=fuente)
+        d.text((cx - (bbox[2] - bbox[0]) / 2 - bbox[0], cy - bbox[1]), texto, font=fuente, fill=color)
+
+    _texto_col("FECHA DE COMIENZO", f_lbl, col_izq, y + 20, COL_GRIS)
+    _texto_col(estudiante.fecha_comienzo.strftime("%d/%m/%Y"), f_val, col_izq, y + 54, COL_TINTA)
+    d.line([(ancho // 2, y + 18), (ancho // 2, y + caja_h - 18)], fill="#e2e8f0", width=2)
+    _texto_col("FECHA DE FINALIZACION", f_lbl, col_der, y + 20, COL_GRIS)
+    _texto_col(estudiante.fecha_finalizacion.strftime("%d/%m/%Y"), f_val, col_der, y + 54, COL_TINTA)
+    y += caja_h + 26
+
+    # Badge de vigencia
+    if estado_vigencia == "CADUCADO":
+        bg_b, fg_b, txt_b = "#fee2e2", "#991b1b", "QR CADUCADO / INACTIVO"
+    elif estado_vigencia == "GRACIA":
+        rest = f" ({dias_gracia}d restantes)" if dias_gracia is not None else ""
+        bg_b, fg_b, txt_b = "#fef3c7", "#92400e", f"PERIODO DE GRACIA{rest}"
+    else:
+        bg_b, fg_b, txt_b = "#d1fae5", "#065f46", "CREDENCIAL VIGENTE"
+
+    b_w, b_h = 460, 44
+    b_x = (ancho - b_w) // 2
+    d.rounded_rectangle([b_x, y, b_x + b_w, y + b_h], radius=22, fill=bg_b)
+    _centrado(d, txt_b, _fuente(20, negrita=True), y + 11, fg_b, ancho=ancho)
+    y += b_h + 28
+
+    # QR en el centro (contiene ÚNICAMENTE qr_token)
+    qr_tam = 540
+    qr_x = (ancho - qr_tam) // 2
+    d.rounded_rectangle(
+        [qr_x - 24, y - 24, qr_x + qr_tam + 24, y + qr_tam + 24],
+        radius=20,
+        fill=COL_BLANCO,
+        outline="#e2e8f0",
+        width=3,
+    )
+    qr_img = _dibujar_qr(estudiante.qr_token, qr_tam)
+    lienzo.paste(qr_img, (qr_x, y))
+    qr_img.close()
+    y += qr_tam + 44
+
+    _centrado(d, estudiante.qr_token, _fuente(34, negrita=True), y, COL_TINTA, ancho=ancho)
+    y += 48
+    _centrado(
+        d,
+        "Presenta este codigo QR al ingresar a clases",
+        _fuente(20),
+        y,
+        COL_GRIS,
+        ancho=ancho,
+    )
+
+    # Pie
+    d.rectangle([0, alto - 78, ancho, alto], fill=COL_TINTA)
+    _centrado(
+        d,
+        "Neurociencias · Control Academico y Asistencia",
+        _fuente(20),
+        alto - 50,
+        "#cbd5e1",
+        ancho=ancho,
+    )
+
+    buf = io.BytesIO()
+    lienzo.save(buf, format="PNG", optimize=True)
+    lienzo.close()
+    return buf.getvalue()
 
 
 def generar_iconos_pwa() -> dict[str, str]:

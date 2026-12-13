@@ -1,0 +1,2213 @@
+"""Rutas del Módulo Académico y Estudiantil (Dirección + Portal del Docente)."""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+from datetime import date, datetime, time, timedelta
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import Optional
+from zoneinfo import ZoneInfo
+
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
+from fastapi.responses import HTMLResponse, Response
+from fastapi.templating import Jinja2Templates
+from sqlalchemy import func, or_, select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.concurrency import run_in_threadpool
+
+from . import schemas, utils_excel, utils_qr
+from .auth import (
+    get_usuario_actual,
+    requiere_direccion_o_admin,
+    requiere_directora,
+    requiere_docente,
+)
+from .database import get_db
+from .models import (
+    DIAS_GRACIA_ESTUDIANTE,
+    ESTADO_EST_FALTA,
+    ESTADO_EST_PRESENTE,
+    ESTADO_EST_TARDANZA,
+    GRADOS_POR_NIVEL,
+    NIVEL_PRIMARIA,
+    NIVEL_SECUNDARIA,
+    PROGRAMA_MATEMATICAS,
+    PROGRAMA_NEUROKIDS,
+    ROL_DOCENTE,
+    VIGENCIA_CADUCADO,
+    VIGENCIA_GRACIA,
+    VIGENCIA_VIGENTE,
+    AsignacionDocente,
+    AsistenciaEstudiante,
+    Calificacion,
+    Docente,
+    Estudiante,
+    Examen,
+    Horario,
+    Modulo,
+    ObservacionEstudiante,
+    Usuario,
+)
+
+logger = logging.getLogger("asistencia.academico")
+TZ = ZoneInfo(os.getenv("TZ_NAME", "America/Lima"))
+BASE_DIR = Path(__file__).resolve().parent
+EXAMENES_UPLOAD_DIR = BASE_DIR / "static" / "uploads" / "examenes"
+templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
+
+router = APIRouter(tags=["academico"])
+
+
+def ahora_lima() -> datetime:
+    return datetime.now(TZ).replace(tzinfo=None)
+
+
+def hoy_lima() -> date:
+    return ahora_lima().date()
+
+
+# ---------------------------------------------------------------------------
+# Regla de caducidad a los 30 días (expiración lógica, sin borrar historial)
+# ---------------------------------------------------------------------------
+def evaluar_vigencia(
+    estudiante: Estudiante, fecha_ref: date | None = None
+) -> tuple[str, int | None, bool]:
+    """Devuelve (estado_vigencia, dias_gracia_restantes, permite_escaneo)."""
+    ref = fecha_ref or hoy_lima()
+    limite_gracia = estudiante.fecha_finalizacion + timedelta(days=DIAS_GRACIA_ESTUDIANTE)
+
+    if ref > limite_gracia or not estudiante.qr_activo:
+        return VIGENCIA_CADUCADO, 0, False
+    if ref <= estudiante.fecha_finalizacion:
+        return VIGENCIA_VIGENTE, None, True
+
+    restantes = max(0, (limite_gracia - ref).days)
+    return VIGENCIA_GRACIA, restantes, True
+
+
+async def sincronizar_vigencia_estudiantes(db: AsyncSession) -> int:
+    """Marca automáticamente qr_activo=False a quienes superaron los 30 días de gracia."""
+    limite = hoy_lima() - timedelta(days=DIAS_GRACIA_ESTUDIANTE)
+    res = await db.execute(
+        update(Estudiante)
+        .where(Estudiante.qr_activo.is_(True), Estudiante.fecha_finalizacion < limite)
+        .values(qr_activo=False)
+    )
+    if res.rowcount:
+        await db.commit()
+    return int(res.rowcount or 0)
+
+
+# ---------------------------------------------------------------------------
+# Helpers de Vacantes en Vivo y Serializadores
+# ---------------------------------------------------------------------------
+async def _contar_matriculados_activos(
+    db: AsyncSession, asignacion_ids: list[int], fecha_ref: date | None = None
+) -> dict[int, int]:
+    """Un estudiante ocupa vacante solo si fecha_finalizacion >= hoy y qr_activo=True."""
+    if not asignacion_ids:
+        return {}
+    ref = fecha_ref or hoy_lima()
+    filas = (
+        await db.execute(
+            select(Estudiante.asignacion_id, func.count())
+            .where(
+                Estudiante.asignacion_id.in_(asignacion_ids),
+                Estudiante.fecha_finalizacion >= ref,
+                Estudiante.qr_activo.is_(True),
+            )
+            .group_by(Estudiante.asignacion_id)
+        )
+    ).all()
+    return {int(aid): int(cnt) for aid, cnt in filas if aid is not None}
+
+
+def _asignacion_out(asig: AsignacionDocente, matriculados: int) -> schemas.AsignacionOut:
+    capacidad = int(asig.capacidad_maxima or 0)
+    vacantes = max(0, capacidad - matriculados)
+    if vacantes <= 0:
+        semaforo = "ROJO"
+    elif vacantes <= 3:
+        semaforo = "AMBAR"
+    else:
+        semaforo = "VERDE"
+
+    return schemas.AsignacionOut(
+        id=asig.id,
+        docente_id=asig.docente_id,
+        docente_nombre=asig.docente.nombre_completo if asig.docente else "Sin docente",
+        modulo_id=asig.modulo_id,
+        modulo_nombre=asig.modulo.nombre if asig.modulo else "Módulo",
+        programa=(asig.programa or (asig.modulo.programa if asig.modulo else PROGRAMA_MATEMATICAS)),  # type: ignore[arg-type]
+        nivel=asig.modulo.nivel if asig.modulo else NIVEL_PRIMARIA,  # type: ignore[arg-type]
+        horario_id=asig.horario_id,
+        horario_nombre=asig.horario.nombre if asig.horario else "",
+        hora_inicio=asig.horario.hora_inicio if asig.horario else time(0, 0),
+        hora_fin=asig.horario.hora_fin if asig.horario else time(0, 0),
+        horario_texto=asig.horario.rango_texto if asig.horario else "",
+        requiere_acta_recojo=bool(asig.horario.requiere_acta_recojo) if asig.horario else False,
+        capacidad_maxima=capacidad,
+        matriculados_actuales=matriculados,
+        vacantes_disponibles=vacantes,
+        semaforo=semaforo,  # type: ignore[arg-type]
+        activo=bool(asig.activo),
+    )
+
+
+async def _validar_cupo_asignacion(
+    db: AsyncSession,
+    asignacion_id: int,
+    estudiante_actual: Estudiante | None = None,
+    fecha_fin_objetivo: date | None = None,
+    qr_activo_objetivo: bool = True,
+) -> AsignacionDocente:
+    asig = await db.get(AsignacionDocente, asignacion_id)
+    if asig is None or not asig.activo:
+        raise HTTPException(
+            status_code=404,
+            detail="La asignación de módulo y horario seleccionada no existe o está inactiva.",
+        )
+
+    hoy_ref = hoy_lima()
+    ocupara_cupo = bool(
+        qr_activo_objetivo and (fecha_fin_objetivo is None or fecha_fin_objetivo >= hoy_ref)
+    )
+    if not ocupara_cupo:
+        return asig
+
+    ya_ocupa_aqui = bool(
+        estudiante_actual is not None
+        and estudiante_actual.asignacion_id == asignacion_id
+        and estudiante_actual.fecha_finalizacion >= hoy_ref
+        and estudiante_actual.qr_activo
+    )
+    if ya_ocupa_aqui:
+        return asig
+
+    conteo = await _contar_matriculados_activos(db, [asignacion_id], hoy_ref)
+    matriculados = conteo.get(asignacion_id, 0)
+    if matriculados >= asig.capacidad_maxima:
+        raise HTTPException(
+            status_code=409,
+            detail="No quedan vacantes disponibles en este módulo y horario",
+        )
+    return asig
+
+
+def _estudiante_out(est: Estudiante, fecha_ref: date | None = None) -> schemas.EstudianteOut:
+    vigencia, dias_restantes, permite = evaluar_vigencia(est, fecha_ref)
+    return schemas.EstudianteOut(
+        id=est.id,
+        numero_matricula=est.numero_matricula,
+        nombres=est.nombres,
+        apellidos=est.apellidos,
+        nombre_completo=est.nombre_completo,
+        programa=(est.programa or PROGRAMA_MATEMATICAS),  # type: ignore[arg-type]
+        nivel=(est.nivel or NIVEL_PRIMARIA),  # type: ignore[arg-type]
+        grado=est.grado,
+        edad=est.edad,
+        adelanto=float(est.adelanto or 0),
+        saldo=float(est.saldo or 0),
+        apoderado_nombre=est.apoderado_nombre or "",
+        apoderado_telefono=est.apoderado_telefono or "",
+        fecha_comienzo=est.fecha_comienzo,
+        fecha_finalizacion=est.fecha_finalizacion,
+        docente_id=est.docente_id,
+        docente_nombre=est.docente_nombre,
+        asignacion_id=est.asignacion_id,
+        modulo_nombre=est.modulo_nombre,
+        horario_texto=est.horario_texto,
+        qr_token=est.qr_token,
+        qr_activo=bool(est.qr_activo),
+        genera_acta_recojo=bool(est.genera_acta_recojo),
+        estado_vigencia=vigencia,  # type: ignore[arg-type]
+        dias_gracia_restantes=dias_restantes,
+        permite_escaneo=permite,
+        created_at=est.created_at,
+    )
+
+
+def _estudiante_scanner_out(
+    est: Estudiante, fecha_ref: date | None = None
+) -> schemas.EstudianteScannerOut:
+    vigencia, dias_restantes, permite = evaluar_vigencia(est, fecha_ref)
+    return schemas.EstudianteScannerOut(
+        id=est.id,
+        numero_matricula=est.numero_matricula,
+        nombre_completo=est.nombre_completo,
+        programa=(est.programa or PROGRAMA_MATEMATICAS),  # type: ignore[arg-type]
+        nivel=(est.nivel or NIVEL_PRIMARIA),  # type: ignore[arg-type]
+        grado=est.grado,
+        fecha_comienzo=est.fecha_comienzo,
+        fecha_finalizacion=est.fecha_finalizacion,
+        docente_id=est.docente_id,
+        asignacion_id=est.asignacion_id,
+        modulo_nombre=est.modulo_nombre,
+        horario_texto=est.horario_texto,
+        qr_token=est.qr_token,
+        qr_activo=bool(est.qr_activo),
+        genera_acta_recojo=bool(est.genera_acta_recojo),
+        estado_vigencia=vigencia,  # type: ignore[arg-type]
+        dias_gracia_restantes=dias_restantes,
+        permite_escaneo=permite,
+    )
+
+
+def _asistencia_est_out(a: AsistenciaEstudiante) -> schemas.AsistenciaEstudianteOut:
+    est = a.estudiante
+    vigencia, dias_restantes, _ = evaluar_vigencia(est) if est else (VIGENCIA_VIGENTE, None, True)
+    asig = a.asignacion or (est.asignacion if est else None)
+    return schemas.AsistenciaEstudianteOut(
+        id=a.id,
+        estudiante_id=a.estudiante_id,
+        numero_matricula=est.numero_matricula if est else "",
+        estudiante_nombre=est.nombre_completo if est else "",
+        estudiante_nivel=(est.nivel or NIVEL_PRIMARIA) if est else NIVEL_PRIMARIA,
+        estudiante_grado=est.grado if est else "",
+        docente_id=a.docente_id,
+        docente_nombre=a.docente.nombre_completo if a.docente else (est.docente_nombre if est else ""),
+        asignacion_id=a.asignacion_id,
+        modulo_nombre=asig.modulo.nombre if (asig and asig.modulo) else "",
+        horario_texto=asig.horario.rango_texto if (asig and asig.horario) else "",
+        fecha=a.fecha,
+        hora_escaneo=a.hora_escaneo,
+        estado=a.estado,  # type: ignore[arg-type]
+        estado_vigencia=vigencia,  # type: ignore[arg-type]
+        dias_gracia_restantes=dias_restantes,
+    )
+
+
+async def _generar_numero_matricula(db: AsyncSession) -> str:
+    siguiente = ((await db.scalar(select(func.max(Estudiante.id)))) or 0) + 1
+    for offset in range(100):
+        cand = f"MAT-{siguiente + offset:04d}"
+        existe = await db.scalar(select(Estudiante.id).where(Estudiante.numero_matricula == cand))
+        if not existe:
+            return cand
+    return utils_qr.nuevo_qr_token_estudiante().replace("EST-", "MAT-")
+
+
+async def _generar_qr_unico_estudiante(db: AsyncSession) -> str:
+    token = utils_qr.nuevo_qr_token_estudiante()
+    for _ in range(15):
+        existe = await db.scalar(select(Estudiante.id).where(Estudiante.qr_token == token))
+        if not existe:
+            return token
+        token = utils_qr.nuevo_qr_token_estudiante()
+    return token
+
+
+# ===========================================================================
+# 0. HORARIOS, MÓDULOS Y ASIGNACIONES DOCENTE (CARGA ACADÉMICA + VACANTES)
+# ===========================================================================
+@router.get("/api/horarios", response_model=list[schemas.HorarioOut])
+async def listar_horarios(
+    solo_activos: bool = Query(False),
+    db: AsyncSession = Depends(get_db),
+    _u: Usuario = Depends(requiere_direccion_o_admin),
+) -> list[schemas.HorarioOut]:
+    stmt = select(Horario).order_by(Horario.hora_inicio.asc(), Horario.id.asc())
+    if solo_activos:
+        stmt = stmt.where(Horario.activo.is_(True))
+    filas = (await db.scalars(stmt)).all()
+    return [
+        schemas.HorarioOut(
+            id=h.id,
+            nombre=h.nombre,
+            hora_inicio=h.hora_inicio,
+            hora_fin=h.hora_fin,
+            requiere_acta_recojo=bool(h.requiere_acta_recojo),
+            activo=h.activo,
+            rango_texto=h.rango_texto,
+        )
+        for h in filas
+    ]
+
+
+@router.post("/api/horarios", response_model=schemas.HorarioOut, status_code=201)
+async def crear_horario(
+    datos: schemas.HorarioCreate,
+    db: AsyncSession = Depends(get_db),
+    _u: Usuario = Depends(requiere_directora),
+) -> schemas.HorarioOut:
+    h = Horario(
+        nombre=datos.nombre.strip(),
+        hora_inicio=datos.hora_inicio,
+        hora_fin=datos.hora_fin,
+        requiere_acta_recojo=datos.requiere_acta_recojo,
+        activo=datos.activo,
+        created_at=ahora_lima(),
+    )
+    db.add(h)
+    await db.commit()
+    await db.refresh(h)
+    return schemas.HorarioOut(
+        id=h.id,
+        nombre=h.nombre,
+        hora_inicio=h.hora_inicio,
+        hora_fin=h.hora_fin,
+        requiere_acta_recojo=bool(h.requiere_acta_recojo),
+        activo=h.activo,
+        rango_texto=h.rango_texto,
+    )
+
+
+@router.put("/api/horarios/{horario_id}", response_model=schemas.HorarioOut)
+async def editar_horario(
+    horario_id: int,
+    datos: schemas.HorarioUpdate,
+    db: AsyncSession = Depends(get_db),
+    _u: Usuario = Depends(requiere_directora),
+) -> schemas.HorarioOut:
+    h = await db.get(Horario, horario_id)
+    if h is None:
+        raise HTTPException(status_code=404, detail="Horario no encontrado.")
+    cambios = datos.model_dump(exclude_unset=True)
+    hi = cambios.get("hora_inicio", h.hora_inicio)
+    hf = cambios.get("hora_fin", h.hora_fin)
+    if hf <= hi:
+        raise HTTPException(status_code=400, detail="La hora de fin debe ser posterior al inicio.")
+    for k, v in cambios.items():
+        setattr(h, k, v.strip() if isinstance(v, str) else v)
+    await db.commit()
+    await db.refresh(h)
+    return schemas.HorarioOut(
+        id=h.id,
+        nombre=h.nombre,
+        hora_inicio=h.hora_inicio,
+        hora_fin=h.hora_fin,
+        requiere_acta_recojo=bool(h.requiere_acta_recojo),
+        activo=h.activo,
+        rango_texto=h.rango_texto,
+    )
+
+
+@router.delete("/api/horarios/{horario_id}")
+async def eliminar_horario(
+    horario_id: int,
+    db: AsyncSession = Depends(get_db),
+    _u: Usuario = Depends(requiere_directora),
+) -> dict:
+    h = await db.get(Horario, horario_id)
+    if h is None:
+        raise HTTPException(status_code=404, detail="Horario no encontrado.")
+    await db.delete(h)
+    await db.commit()
+    return {"ok": True, "mensaje": "Horario eliminado."}
+
+
+@router.get("/api/modulos", response_model=list[schemas.ModuloOut])
+async def listar_modulos(
+    programa: Optional[str] = Query(None),
+    nivel: Optional[str] = Query(None),
+    solo_activos: bool = Query(False),
+    db: AsyncSession = Depends(get_db),
+    _u: Usuario = Depends(requiere_direccion_o_admin),
+) -> list[schemas.ModuloOut]:
+    stmt = select(Modulo).order_by(Modulo.programa.asc(), Modulo.nivel.asc(), Modulo.nombre.asc())
+    if programa:
+        stmt = stmt.where(Modulo.programa == programa.strip().upper())
+    if nivel:
+        stmt = stmt.where(Modulo.nivel == nivel.strip().upper())
+    if solo_activos:
+        stmt = stmt.where(Modulo.activo.is_(True))
+    filas = (await db.scalars(stmt)).all()
+    return [schemas.ModuloOut.model_validate(m) for m in filas]
+
+
+@router.post("/api/modulos", response_model=schemas.ModuloOut, status_code=201)
+async def crear_modulo(
+    datos: schemas.ModuloCreate,
+    db: AsyncSession = Depends(get_db),
+    _u: Usuario = Depends(requiere_directora),
+) -> schemas.ModuloOut:
+    nivel = NIVEL_PRIMARIA if datos.programa == PROGRAMA_NEUROKIDS else datos.nivel
+    m = Modulo(
+        nombre=datos.nombre.strip(),
+        programa=datos.programa,
+        nivel=nivel,
+        descripcion=datos.descripcion.strip(),
+        activo=datos.activo,
+        created_at=ahora_lima(),
+    )
+    db.add(m)
+    await db.commit()
+    await db.refresh(m)
+    return schemas.ModuloOut.model_validate(m)
+
+
+@router.put("/api/modulos/{modulo_id}", response_model=schemas.ModuloOut)
+async def editar_modulo(
+    modulo_id: int,
+    datos: schemas.ModuloUpdate,
+    db: AsyncSession = Depends(get_db),
+    _u: Usuario = Depends(requiere_directora),
+) -> schemas.ModuloOut:
+    m = await db.get(Modulo, modulo_id)
+    if m is None:
+        raise HTTPException(status_code=404, detail="Módulo no encontrado.")
+    cambios = datos.model_dump(exclude_unset=True)
+    nuevo_prog = cambios.get("programa", m.programa)
+    nuevo_niv = cambios.get("nivel", m.nivel)
+    if nuevo_prog == PROGRAMA_NEUROKIDS and nuevo_niv != NIVEL_PRIMARIA:
+        raise HTTPException(
+            status_code=422, detail="El programa Neurokids es exclusivo para nivel Primaria."
+        )
+    for k, v in cambios.items():
+        setattr(m, k, v.strip() if isinstance(v, str) else v)
+    await db.commit()
+    await db.refresh(m)
+    return schemas.ModuloOut.model_validate(m)
+
+
+@router.delete("/api/modulos/{modulo_id}")
+async def eliminar_modulo(
+    modulo_id: int,
+    db: AsyncSession = Depends(get_db),
+    _u: Usuario = Depends(requiere_directora),
+) -> dict:
+    m = await db.get(Modulo, modulo_id)
+    if m is None:
+        raise HTTPException(status_code=404, detail="Módulo no encontrado.")
+    await db.delete(m)
+    await db.commit()
+    return {"ok": True, "mensaje": "Módulo eliminado."}
+
+
+async def _validar_cruce_docente(
+    db: AsyncSession,
+    docente_id: int,
+    horario_id: int,
+    ignorar_id: int | None = None,
+) -> None:
+    horario = await db.get(Horario, horario_id)
+    if horario is None:
+        raise HTTPException(status_code=404, detail="Horario no encontrado.")
+
+    stmt = select(AsignacionDocente).where(
+        AsignacionDocente.docente_id == docente_id,
+        AsignacionDocente.activo.is_(True),
+    )
+    if ignorar_id is not None:
+        stmt = stmt.where(AsignacionDocente.id != ignorar_id)
+    existentes = (await db.scalars(stmt)).all()
+    for a in existentes:
+        if a.horario_id == horario_id:
+            mod = a.modulo.nombre if a.modulo else "otro módulo"
+            raise HTTPException(
+                status_code=409,
+                detail=f"El docente ya tiene asignado «{mod}» exactamente en este mismo horario ({horario.rango_texto}).",
+            )
+        if a.horario and (
+            horario.hora_inicio < a.horario.hora_fin and a.horario.hora_inicio < horario.hora_fin
+        ):
+            mod = a.modulo.nombre if a.modulo else "otro módulo"
+            raise HTTPException(
+                status_code=409,
+                detail=f"El horario {horario.rango_texto} se superpone con «{mod}» ({a.horario.rango_texto}) del mismo docente.",
+            )
+
+
+@router.get("/api/asignaciones", response_model=list[schemas.AsignacionOut])
+async def listar_asignaciones(
+    programa: Optional[str] = Query(None),
+    nivel: Optional[str] = Query(None),
+    docente_id: Optional[int] = Query(None),
+    solo_activos: bool = Query(False),
+    db: AsyncSession = Depends(get_db),
+    _u: Usuario = Depends(requiere_direccion_o_admin),
+) -> list[schemas.AsignacionOut]:
+    await sincronizar_vigencia_estudiantes(db)
+    stmt = (
+        select(AsignacionDocente)
+        .join(Horario, AsignacionDocente.horario_id == Horario.id)
+        .join(Modulo, AsignacionDocente.modulo_id == Modulo.id)
+        .order_by(Horario.hora_inicio.asc(), Modulo.nombre.asc(), AsignacionDocente.id.asc())
+    )
+    if programa:
+        stmt = stmt.where(AsignacionDocente.programa == programa.strip().upper())
+    if nivel:
+        stmt = stmt.where(Modulo.nivel == nivel.strip().upper())
+    if docente_id:
+        stmt = stmt.where(AsignacionDocente.docente_id == docente_id)
+    if solo_activos:
+        stmt = stmt.where(AsignacionDocente.activo.is_(True))
+
+    filas = (await db.scalars(stmt)).all()
+    conteos = await _contar_matriculados_activos(db, [a.id for a in filas])
+    return [_asignacion_out(a, conteos.get(a.id, 0)) for a in filas]
+
+
+@router.post("/api/asignaciones", response_model=schemas.AsignacionOut, status_code=201)
+async def crear_asignacion(
+    datos: schemas.AsignacionCreate,
+    db: AsyncSession = Depends(get_db),
+    _u: Usuario = Depends(requiere_directora),
+) -> schemas.AsignacionOut:
+    doc = await db.get(Docente, datos.docente_id)
+    if doc is None:
+        raise HTTPException(status_code=404, detail="Docente no encontrado.")
+    mod = await db.get(Modulo, datos.modulo_id)
+    if mod is None:
+        raise HTTPException(status_code=404, detail="Módulo no encontrado.")
+
+    if datos.activo:
+        await _validar_cruce_docente(db, datos.docente_id, datos.horario_id)
+
+    programa = mod.programa or datos.programa or PROGRAMA_MATEMATICAS
+    asig = AsignacionDocente(
+        docente_id=datos.docente_id,
+        modulo_id=datos.modulo_id,
+        horario_id=datos.horario_id,
+        programa=programa,
+        capacidad_maxima=datos.capacidad_maxima,
+        activo=datos.activo,
+        created_at=ahora_lima(),
+    )
+    db.add(asig)
+    await db.commit()
+    await db.refresh(asig)
+    return _asignacion_out(asig, 0)
+
+
+@router.put("/api/asignaciones/{asignacion_id}", response_model=schemas.AsignacionOut)
+async def editar_asignacion(
+    asignacion_id: int,
+    datos: schemas.AsignacionUpdate,
+    db: AsyncSession = Depends(get_db),
+    _u: Usuario = Depends(requiere_directora),
+) -> schemas.AsignacionOut:
+    asig = await db.get(AsignacionDocente, asignacion_id)
+    if asig is None:
+        raise HTTPException(status_code=404, detail="Asignación no encontrada.")
+
+    cambios = datos.model_dump(exclude_unset=True)
+    nuevo_doc = cambios.get("docente_id", asig.docente_id)
+    nuevo_hor = cambios.get("horario_id", asig.horario_id)
+    nuevo_act = cambios.get("activo", asig.activo)
+
+    if "modulo_id" in cambios:
+        mod = await db.get(Modulo, cambios["modulo_id"])
+        if mod is None:
+            raise HTTPException(status_code=404, detail="Módulo no encontrado.")
+        cambios["programa"] = mod.programa
+
+    if nuevo_act:
+        await _validar_cruce_docente(db, nuevo_doc, nuevo_hor, ignorar_id=asig.id)
+
+    for k, v in cambios.items():
+        setattr(asig, k, v)
+    await db.commit()
+    await db.refresh(asig)
+
+    conteo = await _contar_matriculados_activos(db, [asig.id])
+    return _asignacion_out(asig, conteo.get(asig.id, 0))
+
+
+@router.delete("/api/asignaciones/{asignacion_id}")
+async def eliminar_asignacion(
+    asignacion_id: int,
+    db: AsyncSession = Depends(get_db),
+    _u: Usuario = Depends(requiere_directora),
+) -> dict:
+    asig = await db.get(AsignacionDocente, asignacion_id)
+    if asig is None:
+        raise HTTPException(status_code=404, detail="Asignación no encontrada.")
+    await db.delete(asig)
+    await db.commit()
+    return {"ok": True, "mensaje": "Asignación eliminada."}
+
+
+# ===========================================================================
+# 1. GESTIÓN DE ESTUDIANTES (DIRECTORA y ADMIN)
+# ===========================================================================
+@router.get("/api/estudiantes", response_model=list[schemas.EstudianteOut])
+async def listar_estudiantes(
+    q: str = Query("", max_length=80),
+    programa: Optional[str] = Query(None),
+    docente_id: Optional[int] = Query(None),
+    asignacion_id: Optional[int] = Query(None),
+    nivel: Optional[str] = Query(None),
+    vigencia: Optional[str] = Query(None),
+    db: AsyncSession = Depends(get_db),
+    _u: Usuario = Depends(requiere_direccion_o_admin),
+) -> list[schemas.EstudianteOut]:
+    await sincronizar_vigencia_estudiantes(db)
+    stmt = select(Estudiante).order_by(Estudiante.apellidos.asc(), Estudiante.nombres.asc())
+    if programa:
+        stmt = stmt.where(Estudiante.programa == programa.strip().upper())
+    if docente_id:
+        stmt = stmt.where(Estudiante.docente_id == docente_id)
+    if asignacion_id:
+        stmt = stmt.where(Estudiante.asignacion_id == asignacion_id)
+    if nivel:
+        stmt = stmt.where(Estudiante.nivel == nivel.strip().upper())
+    if q.strip():
+        patron = f"%{q.strip().lower()}%"
+        stmt = stmt.where(
+            or_(
+                func.lower(Estudiante.numero_matricula).like(patron),
+                func.lower(Estudiante.nombres).like(patron),
+                func.lower(Estudiante.apellidos).like(patron),
+                func.lower(Estudiante.grado).like(patron),
+                func.lower(Estudiante.apoderado_nombre).like(patron),
+                func.lower(Estudiante.qr_token).like(patron),
+            )
+        )
+    filas = (await db.scalars(stmt)).all()
+    fecha_actual = hoy_lima()
+    salida = [_estudiante_out(e, fecha_actual) for e in filas]
+    if vigencia:
+        v = vigencia.strip().upper()
+        salida = [x for x in salida if x.estado_vigencia == v]
+    return salida
+
+
+@router.post("/api/estudiantes", response_model=schemas.EstudianteOut, status_code=201)
+async def crear_estudiante(
+    datos: schemas.EstudianteCreate,
+    db: AsyncSession = Depends(get_db),
+    _u: Usuario = Depends(requiere_direccion_o_admin),
+) -> schemas.EstudianteOut:
+    docente_id = datos.docente_id
+    programa = datos.programa
+    genera_acta = bool(datos.genera_acta_recojo) if datos.genera_acta_recojo is not None else False
+    limite = hoy_lima() - timedelta(days=DIAS_GRACIA_ESTUDIANTE)
+    qr_activo = datos.fecha_finalizacion >= limite
+
+    if datos.asignacion_id is not None:
+        asig = await _validar_cupo_asignacion(
+            db,
+            datos.asignacion_id,
+            estudiante_actual=None,
+            fecha_fin_objetivo=datos.fecha_finalizacion,
+            qr_activo_objetivo=qr_activo,
+        )
+        docente_id = asig.docente_id
+        programa = asig.programa or programa
+        if programa == PROGRAMA_NEUROKIDS and datos.nivel != NIVEL_PRIMARIA:
+            raise HTTPException(
+                status_code=422, detail="El programa Neurokids es exclusivo para nivel Primaria."
+            )
+        if datos.genera_acta_recojo is None:
+            genera_acta = bool(asig.horario and asig.horario.requiere_acta_recojo)
+    elif docente_id is not None:
+        doc = await db.get(Docente, docente_id)
+        if doc is None:
+            raise HTTPException(status_code=404, detail="El docente seleccionado no existe.")
+
+    matricula = datos.numero_matricula or await _generar_numero_matricula(db)
+    dup_mat = await db.scalar(
+        select(Estudiante.id).where(func.upper(Estudiante.numero_matricula) == matricula.upper())
+    )
+    if dup_mat:
+        raise HTTPException(status_code=409, detail=f"La matrícula {matricula} ya existe.")
+
+    token = await _generar_qr_unico_estudiante(db)
+
+    est = Estudiante(
+        numero_matricula=matricula,
+        nombres=datos.nombres,
+        apellidos=datos.apellidos,
+        programa=programa,
+        nivel=datos.nivel,
+        grado=datos.grado,
+        edad=datos.edad,
+        adelanto=datos.adelanto,
+        saldo=datos.saldo,
+        apoderado_nombre=datos.apoderado_nombre,
+        apoderado_telefono=datos.apoderado_telefono,
+        fecha_comienzo=datos.fecha_comienzo,
+        fecha_finalizacion=datos.fecha_finalizacion,
+        docente_id=docente_id,
+        asignacion_id=datos.asignacion_id,
+        qr_token=token,
+        qr_activo=qr_activo,
+        genera_acta_recojo=genera_acta,
+        created_at=ahora_lima(),
+    )
+    db.add(est)
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="No se pudo registrar el estudiante (datos duplicados).")
+    await db.refresh(est)
+    return _estudiante_out(est)
+
+
+@router.get("/api/estudiantes/plantilla")
+async def descargar_plantilla_estudiantes(
+    _u: Usuario = Depends(requiere_direccion_o_admin),
+) -> Response:
+    contenido = await run_in_threadpool(utils_excel.plantilla_importar_estudiantes)
+    return Response(
+        content=contenido,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": 'attachment; filename="plantilla_estudiantes.xlsx"',
+            "Content-Length": str(len(contenido)),
+        },
+    )
+
+
+@router.get("/api/estudiantes/export")
+async def exportar_estudiantes_excel(
+    programa: Optional[str] = Query(None),
+    docente_id: Optional[int] = Query(None),
+    asignacion_id: Optional[int] = Query(None),
+    vigencia: Optional[str] = Query(None),
+    db: AsyncSession = Depends(get_db),
+    _u: Usuario = Depends(requiere_direccion_o_admin),
+) -> Response:
+    await sincronizar_vigencia_estudiantes(db)
+    stmt = select(Estudiante).order_by(Estudiante.apellidos.asc(), Estudiante.nombres.asc())
+    if programa:
+        stmt = stmt.where(Estudiante.programa == programa.strip().upper())
+    if docente_id:
+        stmt = stmt.where(Estudiante.docente_id == docente_id)
+    if asignacion_id:
+        stmt = stmt.where(Estudiante.asignacion_id == asignacion_id)
+    filas_orm = (await db.scalars(stmt)).all()
+    fecha_actual = hoy_lima()
+    items = [_estudiante_out(e, fecha_actual).model_dump() for e in filas_orm]
+    if vigencia:
+        v = vigencia.strip().upper()
+        items = [x for x in items if x["estado_vigencia"] == v]
+
+    contenido = await run_in_threadpool(
+        utils_excel.exportar_estudiantes,
+        items,
+        f"Generado el {fecha_actual.strftime('%d/%m/%Y')}",
+    )
+    nombre = f"estudiantes_{fecha_actual.strftime('%Y%m%d')}.xlsx"
+    return Response(
+        content=contenido,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": f'attachment; filename="{nombre}"',
+            "Content-Length": str(len(contenido)),
+        },
+    )
+
+
+def _parse_fecha_excel(valor, por_defecto: date) -> date:
+    if isinstance(valor, datetime):
+        return valor.date()
+    if isinstance(valor, date):
+        return valor
+    txt = str(valor or "").strip()
+    if not txt:
+        return por_defecto
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y"):
+        try:
+            return datetime.strptime(txt[:10], fmt).date()
+        except ValueError:
+            continue
+    return por_defecto
+
+
+def _parse_decimal_excel(valor) -> Decimal:
+    if valor is None or str(valor).strip() == "":
+        return Decimal("0.00")
+    limpio = re.sub(r"[^\d.\-]", "", str(valor).replace(",", "."))
+    try:
+        d = Decimal(limpio)
+        return d if d >= 0 else Decimal("0.00")
+    except (InvalidOperation, ValueError):
+        return Decimal("0.00")
+
+
+def _normalizar_nivel_grado(nivel_raw, grado_raw) -> tuple[str, str]:
+    g_str = " ".join(str(grado_raw or "").split())
+    n_str = str(nivel_raw or "").strip().upper()
+    if not n_str:
+        n_str = NIVEL_SECUNDARIA if "sec" in g_str.lower() else NIVEL_PRIMARIA
+    if n_str not in (NIVEL_PRIMARIA, NIVEL_SECUNDARIA):
+        n_str = NIVEL_PRIMARIA
+    m = re.search(r"([1-6])", g_str)
+    if m:
+        num = int(m.group(1))
+        if n_str == NIVEL_SECUNDARIA and num > 5:
+            num = 5
+        return n_str, f"{num}° {'Secundaria' if n_str == NIVEL_SECUNDARIA else 'Primaria'}"
+    return n_str, GRADOS_POR_NIVEL[n_str][0]
+
+
+@router.post("/api/estudiantes/import")
+async def importar_estudiantes_excel(
+    archivo: UploadFile = File(...),
+    db: AsyncSession = Depends(get_db),
+    _u: Usuario = Depends(requiere_direccion_o_admin),
+) -> dict:
+    nombre_archivo = (archivo.filename or "").lower()
+    if not nombre_archivo.endswith(".xlsx"):
+        raise HTTPException(status_code=400, detail="El archivo debe tener formato .xlsx.")
+    contenido = await archivo.read()
+    if len(contenido) > 5 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="El archivo Excel no debe superar 5 MB.")
+
+    try:
+        filas = await run_in_threadpool(utils_excel.leer_estudiantes_excel, contenido)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail=f"No se pudo leer el Excel: {exc}")
+
+    if not filas:
+        raise HTTPException(status_code=400, detail="El archivo Excel no contiene registros válidos.")
+
+    docentes = (await db.scalars(select(Docente))).all()
+    mapa_docentes = {d.nombre_completo.strip().lower(): d.id for d in docentes}
+    mapa_docentes_email = {d.email.strip().lower(): d.id for d in docentes if d.email}
+
+    hoy_actual = hoy_lima()
+    creados = 0
+    actualizados = 0
+    errores: list[str] = []
+
+    for f in filas:
+        n_fila = f.get("_fila", "?")
+        nombres = " ".join(str(f.get("nombres") or "").split())
+        apellidos = " ".join(str(f.get("apellidos") or "").split())
+        if len(nombres) < 2 or len(apellidos) < 2:
+            errores.append(f"Fila {n_fila}: nombres y apellidos son obligatorios.")
+            continue
+
+        programa_raw = str(f.get("programa") or "").strip().upper()
+        programa = PROGRAMA_NEUROKIDS if "KIDS" in programa_raw else PROGRAMA_MATEMATICAS
+        nivel_in = NIVEL_PRIMARIA if programa == PROGRAMA_NEUROKIDS else f.get("nivel")
+        nivel, grado = _normalizar_nivel_grado(nivel_in, f.get("grado"))
+        if programa == PROGRAMA_NEUROKIDS:
+            nivel = NIVEL_PRIMARIA
+            if "Secundaria" in grado:
+                grado = GRADOS_POR_NIVEL[NIVEL_PRIMARIA][0]
+        edad_raw = f.get("edad")
+        edad = None
+        if edad_raw is not None and str(edad_raw).strip() != "":
+            try:
+                edad_int = int(float(str(edad_raw)))
+                if 1 <= edad_int <= 99:
+                    edad = edad_int
+            except ValueError:
+                pass
+
+        adelanto = _parse_decimal_excel(f.get("adelanto"))
+        saldo = _parse_decimal_excel(f.get("saldo"))
+        apoderado_nombre = " ".join(str(f.get("apoderado_nombre") or "").split())
+        apoderado_telefono = " ".join(str(f.get("apoderado_telefono") or "").split())
+        fecha_comienzo = _parse_fecha_excel(f.get("fecha_comienzo"), hoy_actual)
+        fecha_finalizacion = _parse_fecha_excel(
+            f.get("fecha_finalizacion"), fecha_comienzo + timedelta(days=30)
+        )
+        if fecha_finalizacion < fecha_comienzo:
+            fecha_finalizacion = fecha_comienzo
+
+        docente_id = None
+        doc_ref = str(f.get("docente_nombre") or "").strip().lower()
+        if doc_ref:
+            docente_id = mapa_docentes.get(doc_ref) or mapa_docentes_email.get(doc_ref)
+            if docente_id is None:
+                for nombre_doc, did in mapa_docentes.items():
+                    if doc_ref in nombre_doc:
+                        docente_id = did
+                        break
+
+        mat = str(f.get("numero_matricula") or "").strip().upper()
+        existente = None
+        if mat:
+            existente = await db.scalar(
+                select(Estudiante).where(func.upper(Estudiante.numero_matricula) == mat)
+            )
+        else:
+            mat = await _generar_numero_matricula(db)
+
+        limite = hoy_actual - timedelta(days=DIAS_GRACIA_ESTUDIANTE)
+        qr_activo = fecha_finalizacion >= limite
+
+        if existente is not None:
+            existente.nombres = nombres
+            existente.apellidos = apellidos
+            existente.programa = programa
+            existente.nivel = nivel
+            existente.grado = grado
+            existente.edad = edad
+            existente.adelanto = adelanto
+            existente.saldo = saldo
+            existente.apoderado_nombre = apoderado_nombre
+            existente.apoderado_telefono = apoderado_telefono
+            existente.fecha_comienzo = fecha_comienzo
+            existente.fecha_finalizacion = fecha_finalizacion
+            if docente_id is not None:
+                existente.docente_id = docente_id
+            existente.qr_activo = qr_activo
+            actualizados += 1
+        else:
+            token = await _generar_qr_unico_estudiante(db)
+            nuevo = Estudiante(
+                numero_matricula=mat,
+                nombres=nombres,
+                apellidos=apellidos,
+                programa=programa,
+                nivel=nivel,
+                grado=grado,
+                edad=edad,
+                adelanto=adelanto,
+                saldo=saldo,
+                apoderado_nombre=apoderado_nombre,
+                apoderado_telefono=apoderado_telefono,
+                fecha_comienzo=fecha_comienzo,
+                fecha_finalizacion=fecha_finalizacion,
+                docente_id=docente_id,
+                qr_token=token,
+                qr_activo=qr_activo,
+                created_at=ahora_lima(),
+            )
+            db.add(nuevo)
+            await db.flush()
+            creados += 1
+
+    await db.commit()
+    return {
+        "ok": True,
+        "creados": creados,
+        "actualizados": actualizados,
+        "errores": errores[:20],
+        "mensaje": f"Importación completada: {creados} creados, {actualizados} actualizados.",
+    }
+
+
+@router.get("/api/estudiantes/{estudiante_id}", response_model=schemas.EstudianteOut)
+async def obtener_estudiante(
+    estudiante_id: int,
+    db: AsyncSession = Depends(get_db),
+    _u: Usuario = Depends(requiere_direccion_o_admin),
+) -> schemas.EstudianteOut:
+    est = await db.get(Estudiante, estudiante_id)
+    if est is None:
+        raise HTTPException(status_code=404, detail="Estudiante no encontrado.")
+    vig, _, _ = evaluar_vigencia(est)
+    if vig == VIGENCIA_CADUCADO and est.qr_activo:
+        est.qr_activo = False
+        await db.commit()
+    return _estudiante_out(est)
+
+
+@router.put("/api/estudiantes/{estudiante_id}", response_model=schemas.EstudianteOut)
+async def editar_estudiante(
+    estudiante_id: int,
+    datos: schemas.EstudianteUpdate,
+    db: AsyncSession = Depends(get_db),
+    _u: Usuario = Depends(requiere_direccion_o_admin),
+) -> schemas.EstudianteOut:
+    est = await db.get(Estudiante, estudiante_id)
+    if est is None:
+        raise HTTPException(status_code=404, detail="Estudiante no encontrado.")
+
+    cambios = datos.model_dump(exclude_unset=True)
+    if "numero_matricula" in cambios:
+        if not cambios["numero_matricula"]:
+            cambios.pop("numero_matricula")
+        else:
+            otro = await db.scalar(
+                select(Estudiante.id).where(
+                    func.upper(Estudiante.numero_matricula) == cambios["numero_matricula"].upper(),
+                    Estudiante.id != est.id,
+                )
+            )
+            if otro:
+                raise HTTPException(status_code=409, detail="Ese número de matrícula ya está en uso.")
+
+    f_com = cambios.get("fecha_comienzo", est.fecha_comienzo)
+    f_fin = cambios.get("fecha_finalizacion", est.fecha_finalizacion)
+    if f_fin < f_com:
+        raise HTTPException(
+            status_code=400,
+            detail="La fecha de finalización no puede ser anterior a la fecha de comienzo.",
+        )
+
+    nuevo_prog = cambios.get("programa", est.programa or PROGRAMA_MATEMATICAS)
+    nuevo_nivel = cambios.get("nivel", est.nivel or NIVEL_PRIMARIA)
+    nuevo_grado = cambios.get("grado", est.grado)
+
+    limite = hoy_lima() - timedelta(days=DIAS_GRACIA_ESTUDIANTE)
+    if "fecha_finalizacion" in cambios and "qr_activo" not in cambios:
+        nuevo_qr_activo = f_fin >= limite
+    else:
+        nuevo_qr_activo = cambios.get("qr_activo", est.qr_activo) and (f_fin >= limite)
+
+    if "asignacion_id" in cambios and cambios["asignacion_id"] is not None:
+        asig = await _validar_cupo_asignacion(
+            db,
+            cambios["asignacion_id"],
+            estudiante_actual=est,
+            fecha_fin_objetivo=f_fin,
+            qr_activo_objetivo=nuevo_qr_activo,
+        )
+        cambios["docente_id"] = asig.docente_id
+        nuevo_prog = asig.programa or nuevo_prog
+        cambios["programa"] = nuevo_prog
+    elif "asignacion_id" not in cambios and est.asignacion_id is not None and nuevo_qr_activo:
+        await _validar_cupo_asignacion(
+            db,
+            est.asignacion_id,
+            estudiante_actual=est,
+            fecha_fin_objetivo=f_fin,
+            qr_activo_objetivo=nuevo_qr_activo,
+        )
+    elif "docente_id" in cambios and cambios["docente_id"] is not None:
+        doc = await db.get(Docente, cambios["docente_id"])
+        if doc is None:
+            raise HTTPException(status_code=404, detail="El docente seleccionado no existe.")
+
+    if nuevo_prog == PROGRAMA_NEUROKIDS and nuevo_nivel != NIVEL_PRIMARIA:
+        raise HTTPException(
+            status_code=422, detail="El programa Neurokids es exclusivo para nivel Primaria."
+        )
+    if "nivel" in cambios or "grado" in cambios or "programa" in cambios:
+        permitidos = GRADOS_POR_NIVEL.get(nuevo_nivel, ())
+        if nuevo_grado not in permitidos:
+            raise HTTPException(
+                status_code=400,
+                detail=f"El grado '{nuevo_grado}' no corresponde al nivel {nuevo_nivel}.",
+            )
+
+    for campo, valor in cambios.items():
+        setattr(est, campo, valor)
+    est.qr_activo = nuevo_qr_activo
+
+    await db.commit()
+    await db.refresh(est)
+    return _estudiante_out(est)
+
+
+@router.delete("/api/estudiantes/{estudiante_id}")
+async def eliminar_estudiante(
+    estudiante_id: int,
+    db: AsyncSession = Depends(get_db),
+    _u: Usuario = Depends(requiere_direccion_o_admin),
+) -> dict:
+    est = await db.get(Estudiante, estudiante_id)
+    if est is None:
+        raise HTTPException(status_code=404, detail="Estudiante no encontrado.")
+    nombre = est.nombre_completo
+    await db.delete(est)
+    await db.commit()
+    return {"ok": True, "mensaje": f"Estudiante {nombre} eliminado."}
+
+
+@router.get("/api/estudiantes/{estudiante_id}/credencial")
+async def credencial_estudiante_png(
+    estudiante_id: int,
+    db: AsyncSession = Depends(get_db),
+    usuario: Usuario | Docente = Depends(get_usuario_actual),
+) -> Response:
+    """Genera al vuelo en memoria la credencial PNG del estudiante."""
+    est = await db.get(Estudiante, estudiante_id)
+    if est is None:
+        raise HTTPException(status_code=404, detail="Estudiante no encontrado.")
+    if usuario.rol == ROL_DOCENTE and est.docente_id != usuario.id:
+        raise HTTPException(status_code=403, detail="Este estudiante no está asignado a tu grupo.")
+
+    vigencia, dias_restantes, _ = evaluar_vigencia(est)
+    if vigencia == VIGENCIA_CADUCADO and est.qr_activo:
+        est.qr_activo = False
+        await db.commit()
+
+    png_bytes = await run_in_threadpool(
+        utils_qr.generar_credencial_estudiante_bytes,
+        est,
+        vigencia,
+        dias_restantes,
+    )
+    return Response(
+        content=png_bytes,
+        media_type="image/png",
+        headers={
+            "Content-Disposition": f'inline; filename="credencial_{est.qr_token}.png"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+def _fmt_hora_ampm(t: time) -> str:
+    h = t.hour
+    suf = "a. m." if h < 12 else "p. m."
+    h12 = h % 12 or 12
+    return f"{h12:02d}:{t.minute:02d} {suf}"
+
+
+@router.get("/api/estudiantes/{estudiante_id}/acta-compromiso", response_class=HTMLResponse)
+async def acta_compromiso_estudiante(
+    estudiante_id: int,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    _u: Usuario = Depends(requiere_direccion_o_admin),
+) -> HTMLResponse:
+    """Renderiza el Acta de Compromiso de Recojo (A4 imprimible con @media print)."""
+    est = await db.get(Estudiante, estudiante_id)
+    if est is None:
+        raise HTTPException(status_code=404, detail="Estudiante no encontrado.")
+
+    horario = est.asignacion.horario if est.asignacion else None
+    if horario is not None:
+        dt_fin = datetime.combine(hoy_lima(), horario.hora_fin)
+        dt_limite = dt_fin + timedelta(minutes=15)
+        hora_salida = _fmt_hora_ampm(horario.hora_fin)
+        hora_limite_recojo = _fmt_hora_ampm(dt_limite.time())
+        horario_texto = horario.rango_texto
+    else:
+        hora_salida = "Hora de salida del turno"
+        hora_limite_recojo = "15 minutos después de culminar la clase"
+        horario_texto = "Sin horario asignado"
+
+    programa_etiqueta = "Neurokids" if est.programa == PROGRAMA_NEUROKIDS else "Matemáticas"
+    respuesta = templates.TemplateResponse(
+        "acta_compromiso.html",
+        {
+            "request": request,
+            "estudiante": est,
+            "programa_etiqueta": programa_etiqueta,
+            "modulo_nombre": est.modulo_nombre,
+            "docente_nombre": est.docente_nombre,
+            "horario_texto": horario_texto,
+            "hora_salida": hora_salida,
+            "hora_limite_recojo": hora_limite_recojo,
+            "apoderado_nombre": est.apoderado_nombre or "Padre / Apoderado",
+            "apoderado_telefono": est.apoderado_telefono or "No registrado",
+            "fecha_matricula": est.created_at.strftime("%d/%m/%Y") if est.created_at else hoy_lima().strftime("%d/%m/%Y"),
+            "fecha_emision": hoy_lima().strftime("%d/%m/%Y"),
+        },
+    )
+    respuesta.headers["Cache-Control"] = "no-store"
+    return respuesta
+
+
+# ===========================================================================
+# 2. REPORTES ACADÉMICOS PARA DIRECCIÓN / ADMIN
+# ===========================================================================
+@router.get("/api/academico/reportes")
+async def reportes_academicos_direccion(
+    desde: Optional[date] = Query(None),
+    hasta: Optional[date] = Query(None),
+    programa: Optional[str] = Query(None),
+    docente_id: Optional[int] = Query(None),
+    db: AsyncSession = Depends(get_db),
+    _u: Usuario = Depends(requiere_direccion_o_admin),
+) -> dict:
+    await sincronizar_vigencia_estudiantes(db)
+    fecha_desde = desde or hoy_lima().replace(day=1)
+    fecha_hasta = hasta or hoy_lima()
+    prog_filtro = programa.strip().upper() if programa else None
+
+    stmt_est = select(Estudiante).order_by(Estudiante.apellidos.asc())
+    if prog_filtro:
+        stmt_est = stmt_est.where(Estudiante.programa == prog_filtro)
+    if docente_id:
+        stmt_est = stmt_est.where(Estudiante.docente_id == docente_id)
+    estudiantes = (await db.scalars(stmt_est)).all()
+
+    stmt_asist = (
+        select(AsistenciaEstudiante)
+        .join(Estudiante, AsistenciaEstudiante.estudiante_id == Estudiante.id)
+        .where(
+            AsistenciaEstudiante.fecha >= fecha_desde,
+            AsistenciaEstudiante.fecha <= fecha_hasta,
+        )
+        .order_by(AsistenciaEstudiante.fecha.desc(), AsistenciaEstudiante.id.desc())
+    )
+    if prog_filtro:
+        stmt_asist = stmt_asist.where(Estudiante.programa == prog_filtro)
+    if docente_id:
+        stmt_asist = stmt_asist.where(AsistenciaEstudiante.docente_id == docente_id)
+    asistencias = (await db.scalars(stmt_asist)).all()
+
+    stmt_ex = select(Examen).order_by(Examen.fecha_evaluacion.desc())
+    if docente_id:
+        stmt_ex = stmt_ex.where(Examen.docente_id == docente_id)
+    if prog_filtro:
+        stmt_ex = stmt_ex.join(AsignacionDocente, Examen.asignacion_id == AsignacionDocente.id).where(
+            AsignacionDocente.programa == prog_filtro
+        )
+    examenes = (await db.scalars(stmt_ex)).all()
+
+    stmt_obs = (
+        select(ObservacionEstudiante)
+        .join(Estudiante, ObservacionEstudiante.estudiante_id == Estudiante.id)
+        .order_by(ObservacionEstudiante.fecha.desc(), ObservacionEstudiante.id.desc())
+    )
+    if prog_filtro:
+        stmt_obs = stmt_obs.where(Estudiante.programa == prog_filtro)
+    if docente_id:
+        stmt_obs = stmt_obs.where(ObservacionEstudiante.docente_id == docente_id)
+    observaciones = (await db.scalars(stmt_obs.limit(100))).all()
+
+    fecha_ref = hoy_lima()
+    vigentes = sum(1 for e in estudiantes if evaluar_vigencia(e, fecha_ref)[0] == VIGENCIA_VIGENTE)
+    gracia = sum(1 for e in estudiantes if evaluar_vigencia(e, fecha_ref)[0] == VIGENCIA_GRACIA)
+    caducados = len(estudiantes) - vigentes - gracia
+
+    return {
+        "resumen": {
+            "total_estudiantes": len(estudiantes),
+            "vigentes": vigentes,
+            "en_gracia": gracia,
+            "caducados": caducados,
+            "total_adelanto": float(sum((Decimal(e.adelanto or 0) for e in estudiantes), Decimal("0"))),
+            "total_saldo": float(sum((Decimal(e.saldo or 0) for e in estudiantes), Decimal("0"))),
+            "asistencias_periodo": len(asistencias),
+            "examenes": len(examenes),
+        },
+        "asistencias": [_asistencia_est_out(a).model_dump() for a in asistencias[:200]],
+        "observaciones": [
+            schemas.ObservacionOut(
+                id=o.id,
+                estudiante_id=o.estudiante_id,
+                estudiante_nombre=o.estudiante.nombre_completo if o.estudiante else "",
+                docente_id=o.docente_id,
+                docente_nombre=o.docente.nombre_completo if o.docente else "",
+                fecha=o.fecha,
+                comentario=o.comentario,
+                created_at=o.created_at,
+            ).model_dump()
+            for o in observaciones
+        ],
+    }
+
+
+@router.get("/api/academico/reportes/export")
+async def exportar_reporte_academico_direccion(
+    desde: Optional[date] = Query(None),
+    hasta: Optional[date] = Query(None),
+    programa: Optional[str] = Query(None),
+    docente_id: Optional[int] = Query(None),
+    db: AsyncSession = Depends(get_db),
+    _u: Usuario = Depends(requiere_direccion_o_admin),
+) -> Response:
+    await sincronizar_vigencia_estudiantes(db)
+    fecha_desde = desde or hoy_lima().replace(day=1)
+    fecha_hasta = hasta or hoy_lima()
+    prog_filtro = programa.strip().upper() if programa else None
+
+    stmt_est = select(Estudiante).order_by(Estudiante.apellidos.asc(), Estudiante.nombres.asc())
+    if prog_filtro:
+        stmt_est = stmt_est.where(Estudiante.programa == prog_filtro)
+    if docente_id:
+        stmt_est = stmt_est.where(Estudiante.docente_id == docente_id)
+    estudiantes = (await db.scalars(stmt_est)).all()
+
+    stmt_asist = (
+        select(AsistenciaEstudiante)
+        .join(Estudiante, AsistenciaEstudiante.estudiante_id == Estudiante.id)
+        .where(
+            AsistenciaEstudiante.fecha >= fecha_desde,
+            AsistenciaEstudiante.fecha <= fecha_hasta,
+        )
+        .order_by(AsistenciaEstudiante.fecha.desc(), AsistenciaEstudiante.id.desc())
+    )
+    if prog_filtro:
+        stmt_asist = stmt_asist.where(Estudiante.programa == prog_filtro)
+    if docente_id:
+        stmt_asist = stmt_asist.where(AsistenciaEstudiante.docente_id == docente_id)
+    asistencias = (await db.scalars(stmt_asist)).all()
+
+    stmt_ex = select(Examen).order_by(Examen.fecha_evaluacion.asc(), Examen.id.asc())
+    if docente_id:
+        stmt_ex = stmt_ex.where(Examen.docente_id == docente_id)
+    if prog_filtro:
+        stmt_ex = stmt_ex.join(AsignacionDocente, Examen.asignacion_id == AsignacionDocente.id).where(
+            AsignacionDocente.programa == prog_filtro
+        )
+    examenes = (await db.scalars(stmt_ex)).all()
+
+    ex_ids = [e.id for e in examenes]
+    calificaciones = (
+        await db.scalars(select(Calificacion).where(Calificacion.examen_id.in_(ex_ids)))
+    ).all() if ex_ids else []
+
+    etiqueta = "Dirección General"
+    if docente_id:
+        doc = await db.get(Docente, docente_id)
+        if doc:
+            etiqueta = doc.nombre_completo
+
+    contenido = await run_in_threadpool(
+        utils_excel.exportar_grupo_docente,
+        etiqueta,
+        [_estudiante_out(e).model_dump() for e in estudiantes],
+        [_asistencia_est_out(a).model_dump() for a in asistencias],
+        [{"id": ex.id, "titulo": ex.titulo, "fecha_evaluacion": ex.fecha_evaluacion} for ex in examenes],
+        [{"estudiante_id": c.estudiante_id, "examen_id": c.examen_id, "nota": float(c.nota)} for c in calificaciones],
+        f"{fecha_desde.strftime('%d/%m/%Y')} al {fecha_hasta.strftime('%d/%m/%Y')}",
+    )
+    return Response(
+        content=contenido,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": f'attachment; filename="reporte_academico_{hoy_lima().strftime("%Y%m%d")}.xlsx"',
+            "Content-Length": str(len(contenido)),
+        },
+    )
+
+
+# ===========================================================================
+# 3. PORTAL DEL DOCENTE (Bloques, Alumnos, Escáner QR, Exámenes, Notas, Obs.)
+# ===========================================================================
+async def _validar_bloque_docente(
+    db: AsyncSession, docente_id: int, asignacion_id: int | None
+) -> AsignacionDocente | None:
+    if asignacion_id is None:
+        return None
+    asig = await db.get(AsignacionDocente, asignacion_id)
+    if asig is None or asig.docente_id != docente_id:
+        raise HTTPException(
+            status_code=403, detail="El bloque académico seleccionado no pertenece a tu carga."
+        )
+    return asig
+
+
+@router.get("/api/portal/bloques")
+async def portal_bloques_docente(
+    db: AsyncSession = Depends(get_db),
+    docente: Docente = Depends(requiere_docente),
+) -> dict:
+    await sincronizar_vigencia_estudiantes(db)
+    asigs = (
+        await db.scalars(
+            select(AsignacionDocente)
+            .join(Horario, AsignacionDocente.horario_id == Horario.id)
+            .where(AsignacionDocente.docente_id == docente.id, AsignacionDocente.activo.is_(True))
+            .order_by(Horario.hora_inicio.asc(), AsignacionDocente.id.asc())
+        )
+    ).all()
+    conteos = await _contar_matriculados_activos(db, [a.id for a in asigs])
+    bloques = [_asignacion_out(a, conteos.get(a.id, 0)).model_dump() for a in asigs]
+
+    hora_actual = ahora_lima().time()
+    bloque_actual_id = None
+    for a in asigs:
+        if a.horario and a.horario.hora_inicio <= hora_actual < a.horario.hora_fin:
+            bloque_actual_id = a.id
+            break
+    if bloque_actual_id is None:
+        for a in asigs:
+            if a.horario and a.horario.hora_inicio > hora_actual:
+                bloque_actual_id = a.id
+                break
+    if bloque_actual_id is None and asigs:
+        bloque_actual_id = asigs[0].id
+
+    return {"bloques": bloques, "bloque_actual_id": bloque_actual_id}
+
+
+@router.get("/api/portal/resumen")
+async def portal_docente_resumen(
+    asignacion_id: Optional[int] = Query(None),
+    db: AsyncSession = Depends(get_db),
+    docente: Docente = Depends(requiere_docente),
+) -> dict:
+    await sincronizar_vigencia_estudiantes(db)
+    await _validar_bloque_docente(db, docente.id, asignacion_id)
+
+    stmt_est = select(Estudiante).where(Estudiante.docente_id == docente.id)
+    if asignacion_id is not None:
+        stmt_est = stmt_est.where(Estudiante.asignacion_id == asignacion_id)
+    alumnos = (await db.scalars(stmt_est)).all()
+
+    hoy_f = hoy_lima()
+    vigentes = gracia = caducados = 0
+    for a in alumnos:
+        vig, _, _ = evaluar_vigencia(a, hoy_f)
+        if vig == VIGENCIA_VIGENTE:
+            vigentes += 1
+        elif vig == VIGENCIA_GRACIA:
+            gracia += 1
+        else:
+            caducados += 1
+
+    stmt_asist = select(AsistenciaEstudiante).where(
+        AsistenciaEstudiante.docente_id == docente.id,
+        AsistenciaEstudiante.fecha == hoy_f,
+    )
+    if asignacion_id is not None:
+        stmt_asist = stmt_asist.where(AsistenciaEstudiante.asignacion_id == asignacion_id)
+    asist_hoy = (await db.scalars(stmt_asist)).all()
+
+    stmt_ex = select(func.count()).select_from(Examen).where(Examen.docente_id == docente.id)
+    if asignacion_id is not None:
+        stmt_ex = stmt_ex.where(Examen.asignacion_id == asignacion_id)
+    total_examenes = (await db.scalar(stmt_ex)) or 0
+
+    return {
+        "docente": {
+            "id": docente.id,
+            "nombre": docente.nombre_completo,
+            "especialidad": docente.especialidad,
+            "email": docente.email,
+        },
+        "fecha": hoy_f,
+        "asignacion_id": asignacion_id,
+        "total_alumnos": len(alumnos),
+        "vigentes": vigentes,
+        "en_gracia": gracia,
+        "caducados": caducados,
+        "asistencias_hoy": len(asist_hoy),
+        "presentes_hoy": sum(1 for x in asist_hoy if x.estado == ESTADO_EST_PRESENTE),
+        "tardanzas_hoy": sum(1 for x in asist_hoy if x.estado == ESTADO_EST_TARDANZA),
+        "faltas_hoy": sum(1 for x in asist_hoy if x.estado == ESTADO_EST_FALTA),
+        "total_examenes": total_examenes,
+    }
+
+
+@router.get("/api/portal/alumnos", response_model=list[schemas.EstudiantePortalOut])
+async def portal_mis_alumnos(
+    q: str = Query("", max_length=80),
+    asignacion_id: Optional[int] = Query(None),
+    db: AsyncSession = Depends(get_db),
+    docente: Docente = Depends(requiere_docente),
+) -> list[schemas.EstudiantePortalOut]:
+    await sincronizar_vigencia_estudiantes(db)
+    await _validar_bloque_docente(db, docente.id, asignacion_id)
+
+    stmt = (
+        select(Estudiante)
+        .where(Estudiante.docente_id == docente.id)
+        .order_by(Estudiante.apellidos.asc(), Estudiante.nombres.asc())
+    )
+    if asignacion_id is not None:
+        stmt = stmt.where(Estudiante.asignacion_id == asignacion_id)
+    if q.strip():
+        patron = f"%{q.strip().lower()}%"
+        stmt = stmt.where(
+            or_(
+                func.lower(Estudiante.nombres).like(patron),
+                func.lower(Estudiante.apellidos).like(patron),
+                func.lower(Estudiante.grado).like(patron),
+                func.lower(Estudiante.numero_matricula).like(patron),
+                func.lower(Estudiante.qr_token).like(patron),
+            )
+        )
+    alumnos = (await db.scalars(stmt)).all()
+    hoy_f = hoy_lima()
+    ids = [a.id for a in alumnos]
+
+    asist_map: dict[int, str] = {}
+    obs_map: dict[int, int] = {}
+    if ids:
+        stmt_a = select(AsistenciaEstudiante).where(
+            AsistenciaEstudiante.estudiante_id.in_(ids),
+            AsistenciaEstudiante.fecha == hoy_f,
+        )
+        if asignacion_id is not None:
+            stmt_a = stmt_a.where(AsistenciaEstudiante.asignacion_id == asignacion_id)
+        asist_hoy = (await db.scalars(stmt_a)).all()
+        asist_map = {a.estudiante_id: a.estado for a in asist_hoy}
+
+        obs_counts = (
+            await db.execute(
+                select(ObservacionEstudiante.estudiante_id, func.count())
+                .where(ObservacionEstudiante.estudiante_id.in_(ids))
+                .group_by(ObservacionEstudiante.estudiante_id)
+            )
+        ).all()
+        obs_map = {eid: int(cnt) for eid, cnt in obs_counts}
+
+    resultado: list[schemas.EstudiantePortalOut] = []
+    for e in alumnos:
+        vig, dias_rest, permite = evaluar_vigencia(e, hoy_f)
+        resultado.append(
+            schemas.EstudiantePortalOut(
+                id=e.id,
+                numero_matricula=e.numero_matricula,
+                nombres=e.nombres,
+                apellidos=e.apellidos,
+                nombre_completo=e.nombre_completo,
+                programa=(e.programa or PROGRAMA_MATEMATICAS),  # type: ignore[arg-type]
+                nivel=(e.nivel or NIVEL_PRIMARIA),  # type: ignore[arg-type]
+                grado=e.grado,
+                edad=e.edad,
+                fecha_comienzo=e.fecha_comienzo,
+                fecha_finalizacion=e.fecha_finalizacion,
+                docente_id=e.docente_id,
+                asignacion_id=e.asignacion_id,
+                modulo_nombre=e.modulo_nombre,
+                horario_texto=e.horario_texto,
+                qr_token=e.qr_token,
+                qr_activo=bool(e.qr_activo),
+                estado_vigencia=vig,  # type: ignore[arg-type]
+                dias_gracia_restantes=dias_rest,
+                permite_escaneo=permite,
+                asistencia_hoy=asist_map.get(e.id),  # type: ignore[arg-type]
+                total_observaciones=obs_map.get(e.id, 0),
+            )
+        )
+    return resultado
+
+
+@router.get("/api/portal/alumnos/scanner", response_model=list[schemas.EstudianteScannerOut])
+async def portal_alumnos_scanner(
+    asignacion_id: Optional[int] = Query(None),
+    db: AsyncSession = Depends(get_db),
+    docente: Docente = Depends(requiere_docente),
+) -> list[schemas.EstudianteScannerOut]:
+    """Lista mínima precargada en JS para respuesta instantánea (< 150 ms)."""
+    await sincronizar_vigencia_estudiantes(db)
+    await _validar_bloque_docente(db, docente.id, asignacion_id)
+
+    stmt = (
+        select(Estudiante)
+        .where(Estudiante.docente_id == docente.id)
+        .order_by(Estudiante.apellidos.asc())
+    )
+    if asignacion_id is not None:
+        stmt = stmt.where(Estudiante.asignacion_id == asignacion_id)
+    alumnos = (await db.scalars(stmt)).all()
+    hoy_f = hoy_lima()
+    return [_estudiante_scanner_out(e, hoy_f) for e in alumnos]
+
+
+@router.post("/api/portal/asistencias/escaneo", response_model=schemas.EscaneoEstudianteOut)
+async def portal_escanear_estudiante(
+    datos: schemas.EscaneoEstudianteIn,
+    db: AsyncSession = Depends(get_db),
+    docente: Docente = Depends(requiere_docente),
+) -> schemas.EscaneoEstudianteOut:
+    token = datos.qr_token.strip().upper()
+    if "TOKEN=" in token:
+        token = token.split("TOKEN=")[-1].split("&")[0].strip()
+
+    est = await db.scalar(select(Estudiante).where(func.upper(Estudiante.qr_token) == token))
+    if est is None:
+        raise HTTPException(status_code=404, detail="Código QR estudiantil no reconocido.")
+    if est.docente_id != docente.id:
+        raise HTTPException(
+            status_code=403,
+            detail="Este estudiante no está asignado a tu grupo.",
+        )
+
+    asig_id = datos.asignacion_id if datos.asignacion_id is not None else est.asignacion_id
+    if datos.asignacion_id is not None:
+        await _validar_bloque_docente(db, docente.id, datos.asignacion_id)
+        if est.asignacion_id != datos.asignacion_id:
+            raise HTTPException(
+                status_code=403,
+                detail=f"{est.nombre_completo} pertenece a otro módulo/horario ({est.modulo_nombre} · {est.horario_texto}).",
+            )
+
+    momento = ahora_lima()
+    fecha_actual = momento.date()
+    vigencia, dias_rest, permite = evaluar_vigencia(est, fecha_actual)
+
+    if not permite or vigencia == VIGENCIA_CADUCADO:
+        if est.qr_activo:
+            est.qr_activo = False
+            await db.commit()
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"QR CADUCADO / INACTIVO: {est.nombre_completo} venció el "
+                f"{est.fecha_finalizacion.strftime('%d/%m/%Y')} y superó los 30 días de gracia. "
+                "Solicita renovación en Dirección."
+            ),
+        )
+
+    stmt_dup = select(AsistenciaEstudiante).where(
+        AsistenciaEstudiante.estudiante_id == est.id,
+        AsistenciaEstudiante.fecha == fecha_actual,
+    )
+    if asig_id is not None:
+        stmt_dup = stmt_dup.where(AsistenciaEstudiante.asignacion_id == asig_id)
+    else:
+        stmt_dup = stmt_dup.where(AsistenciaEstudiante.asignacion_id.is_(None))
+    existente = await db.scalar(stmt_dup)
+
+    if existente is not None:
+        hora_txt = existente.hora_escaneo.strftime("%H:%M:%S") if existente.hora_escaneo else "hoy"
+        raise HTTPException(
+            status_code=409,
+            detail=f"{est.nombre_completo} ya registró {existente.estado} hoy en este bloque ({hora_txt}).",
+        )
+
+    asistencia = AsistenciaEstudiante(
+        estudiante_id=est.id,
+        docente_id=docente.id,
+        asignacion_id=asig_id,
+        fecha=fecha_actual,
+        hora_escaneo=momento.time().replace(microsecond=0),
+        estado=datos.estado,
+        created_at=momento,
+    )
+    db.add(asistencia)
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail=f"{est.nombre_completo} ya cuenta con asistencia registrada hoy en este bloque.",
+        )
+    await db.refresh(asistencia)
+
+    aviso = ""
+    if vigencia == VIGENCIA_GRACIA:
+        aviso = (
+            f"PERIODO DE GRACIA: quedan {dias_rest} día(s) antes de la baja del QR. "
+            "Informar a Dirección."
+        )
+
+    return schemas.EscaneoEstudianteOut(
+        ok=True,
+        mensaje=f"Asistencia ({datos.estado}) registrada correctamente.",
+        aviso=aviso,
+        asistencia=_asistencia_est_out(asistencia),
+        estudiante=_estudiante_scanner_out(est, fecha_actual),
+    )
+
+
+@router.post("/api/portal/asistencias/manual", response_model=schemas.AsistenciaEstudianteOut)
+async def portal_asistencia_manual(
+    datos: schemas.AsistenciaEstudianteManualIn,
+    db: AsyncSession = Depends(get_db),
+    docente: Docente = Depends(requiere_docente),
+) -> schemas.AsistenciaEstudianteOut:
+    est = await db.get(Estudiante, datos.estudiante_id)
+    if est is None or est.docente_id != docente.id:
+        raise HTTPException(status_code=404, detail="Estudiante no encontrado en tu grupo.")
+
+    asig_id = datos.asignacion_id if datos.asignacion_id is not None else est.asignacion_id
+    fecha_obj = datos.fecha or hoy_lima()
+    vigencia, _, permite = evaluar_vigencia(est, fecha_obj)
+    if datos.estado != ESTADO_EST_FALTA and not permite:
+        if est.qr_activo:
+            est.qr_activo = False
+            await db.commit()
+        raise HTTPException(
+            status_code=403,
+            detail="QR CADUCADO / INACTIVO: el estudiante superó los 30 días de gracia.",
+        )
+
+    stmt_ex = select(AsistenciaEstudiante).where(
+        AsistenciaEstudiante.estudiante_id == est.id,
+        AsistenciaEstudiante.fecha == fecha_obj,
+    )
+    if asig_id is not None:
+        stmt_ex = stmt_ex.where(AsistenciaEstudiante.asignacion_id == asig_id)
+    else:
+        stmt_ex = stmt_ex.where(AsistenciaEstudiante.asignacion_id.is_(None))
+    existente = await db.scalar(stmt_ex)
+
+    hora_actual = ahora_lima().time().replace(microsecond=0)
+    if existente is not None:
+        existente.estado = datos.estado
+        if datos.estado != ESTADO_EST_FALTA and existente.hora_escaneo is None:
+            existente.hora_escaneo = hora_actual
+        await db.commit()
+        await db.refresh(existente)
+        return _asistencia_est_out(existente)
+
+    nueva = AsistenciaEstudiante(
+        estudiante_id=est.id,
+        docente_id=docente.id,
+        asignacion_id=asig_id,
+        fecha=fecha_obj,
+        hora_escaneo=hora_actual if datos.estado != ESTADO_EST_FALTA else None,
+        estado=datos.estado,
+        created_at=ahora_lima(),
+    )
+    db.add(nueva)
+    await db.commit()
+    await db.refresh(nueva)
+    return _asistencia_est_out(nueva)
+
+
+@router.get("/api/portal/asistencias", response_model=list[schemas.AsistenciaEstudianteOut])
+async def portal_listar_asistencias(
+    desde: Optional[date] = Query(None),
+    hasta: Optional[date] = Query(None),
+    estudiante_id: Optional[int] = Query(None),
+    asignacion_id: Optional[int] = Query(None),
+    db: AsyncSession = Depends(get_db),
+    docente: Docente = Depends(requiere_docente),
+) -> list[schemas.AsistenciaEstudianteOut]:
+    await _validar_bloque_docente(db, docente.id, asignacion_id)
+    fecha_desde = desde or hoy_lima()
+    fecha_hasta = hasta or hoy_lima()
+    stmt = (
+        select(AsistenciaEstudiante)
+        .join(Estudiante, AsistenciaEstudiante.estudiante_id == Estudiante.id)
+        .where(
+            Estudiante.docente_id == docente.id,
+            AsistenciaEstudiante.fecha >= fecha_desde,
+            AsistenciaEstudiante.fecha <= fecha_hasta,
+        )
+        .order_by(AsistenciaEstudiante.fecha.desc(), AsistenciaEstudiante.id.desc())
+    )
+    if estudiante_id:
+        stmt = stmt.where(AsistenciaEstudiante.estudiante_id == estudiante_id)
+    if asignacion_id is not None:
+        stmt = stmt.where(AsistenciaEstudiante.asignacion_id == asignacion_id)
+    filas = (await db.scalars(stmt)).all()
+    return [_asistencia_est_out(a) for a in filas]
+
+
+# ---------------------------------------------------------------------------
+# Exámenes y Calificaciones (Docente)
+# ---------------------------------------------------------------------------
+async def _examen_out(db: AsyncSession, ex: Examen) -> schemas.ExamenOut:
+    cnt = (
+        await db.scalar(
+            select(func.count()).select_from(Calificacion).where(Calificacion.examen_id == ex.id)
+        )
+    ) or 0
+    return schemas.ExamenOut(
+        id=ex.id,
+        docente_id=ex.docente_id,
+        docente_nombre=ex.docente.nombre_completo if ex.docente else "",
+        asignacion_id=ex.asignacion_id,
+        modulo_nombre=ex.asignacion.modulo.nombre if (ex.asignacion and ex.asignacion.modulo) else "",
+        horario_texto=ex.asignacion.horario.rango_texto if (ex.asignacion and ex.asignacion.horario) else "",
+        titulo=ex.titulo,
+        descripcion=ex.descripcion or "",
+        fecha_evaluacion=ex.fecha_evaluacion,
+        archivo_url=ex.archivo_url or "",
+        created_at=ex.created_at,
+        total_calificados=int(cnt),
+    )
+
+
+@router.get("/api/portal/examenes", response_model=list[schemas.ExamenOut])
+async def portal_listar_examenes(
+    asignacion_id: Optional[int] = Query(None),
+    db: AsyncSession = Depends(get_db),
+    docente: Docente = Depends(requiere_docente),
+) -> list[schemas.ExamenOut]:
+    await _validar_bloque_docente(db, docente.id, asignacion_id)
+    stmt = (
+        select(Examen)
+        .where(Examen.docente_id == docente.id)
+        .order_by(Examen.fecha_evaluacion.desc(), Examen.id.desc())
+    )
+    if asignacion_id is not None:
+        stmt = stmt.where(Examen.asignacion_id == asignacion_id)
+    examenes = (await db.scalars(stmt)).all()
+    return [await _examen_out(db, ex) for ex in examenes]
+
+
+@router.post("/api/portal/examenes", response_model=schemas.ExamenOut, status_code=201)
+async def portal_crear_examen(
+    datos: schemas.ExamenCreate,
+    db: AsyncSession = Depends(get_db),
+    docente: Docente = Depends(requiere_docente),
+) -> schemas.ExamenOut:
+    await _validar_bloque_docente(db, docente.id, datos.asignacion_id)
+    ex = Examen(
+        docente_id=docente.id,
+        asignacion_id=datos.asignacion_id,
+        titulo=datos.titulo,
+        descripcion=datos.descripcion,
+        fecha_evaluacion=datos.fecha_evaluacion,
+        archivo_url=datos.archivo_url,
+        created_at=ahora_lima(),
+    )
+    db.add(ex)
+    await db.commit()
+    await db.refresh(ex)
+    return await _examen_out(db, ex)
+
+
+@router.put("/api/portal/examenes/{examen_id}", response_model=schemas.ExamenOut)
+async def portal_editar_examen(
+    examen_id: int,
+    datos: schemas.ExamenUpdate,
+    db: AsyncSession = Depends(get_db),
+    docente: Docente = Depends(requiere_docente),
+) -> schemas.ExamenOut:
+    ex = await db.get(Examen, examen_id)
+    if ex is None or ex.docente_id != docente.id:
+        raise HTTPException(status_code=404, detail="Examen no encontrado.")
+    cambios = datos.model_dump(exclude_unset=True)
+    if "asignacion_id" in cambios:
+        await _validar_bloque_docente(db, docente.id, cambios["asignacion_id"])
+    for campo, valor in cambios.items():
+        setattr(ex, campo, valor)
+    await db.commit()
+    await db.refresh(ex)
+    return await _examen_out(db, ex)
+
+
+@router.delete("/api/portal/examenes/{examen_id}")
+async def portal_eliminar_examen(
+    examen_id: int,
+    db: AsyncSession = Depends(get_db),
+    docente: Docente = Depends(requiere_docente),
+) -> dict:
+    ex = await db.get(Examen, examen_id)
+    if ex is None or ex.docente_id != docente.id:
+        raise HTTPException(status_code=404, detail="Examen no encontrado.")
+    await db.delete(ex)
+    await db.commit()
+    return {"ok": True, "mensaje": "Examen eliminado."}
+
+
+@router.post("/api/portal/examenes/{examen_id}/archivo")
+async def portal_subir_archivo_examen(
+    examen_id: int,
+    archivo: UploadFile = File(...),
+    db: AsyncSession = Depends(get_db),
+    docente: Docente = Depends(requiere_docente),
+) -> dict:
+    ex = await db.get(Examen, examen_id)
+    if ex is None or ex.docente_id != docente.id:
+        raise HTTPException(status_code=404, detail="Examen no encontrado.")
+    contenido = await archivo.read()
+    if len(contenido) > 5 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="El archivo no debe superar 5 MB.")
+    ext = Path(archivo.filename or "adjunto.pdf").suffix.lower()
+    if ext not in {".pdf", ".doc", ".docx", ".png", ".jpg", ".jpeg", ".webp"}:
+        raise HTTPException(
+            status_code=400,
+            detail="Formato no permitido. Usa PDF, Word o imagen (JPG/PNG).",
+        )
+    EXAMENES_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    nombre_seguro = f"examen_{ex.id}{ext}"
+    destino = EXAMENES_UPLOAD_DIR / nombre_seguro
+    destino.write_bytes(contenido)
+    ex.archivo_url = f"/static/uploads/examenes/{nombre_seguro}"
+    await db.commit()
+    return {"ok": True, "archivo_url": ex.archivo_url}
+
+
+@router.get("/api/portal/examenes/{examen_id}/notas", response_model=list[schemas.CalificacionOut])
+async def portal_listar_notas_examen(
+    examen_id: int,
+    db: AsyncSession = Depends(get_db),
+    docente: Docente = Depends(requiere_docente),
+) -> list[schemas.CalificacionOut]:
+    ex = await db.get(Examen, examen_id)
+    if ex is None or ex.docente_id != docente.id:
+        raise HTTPException(status_code=404, detail="Examen no encontrado.")
+
+    stmt_est = (
+        select(Estudiante)
+        .where(Estudiante.docente_id == docente.id)
+        .order_by(Estudiante.apellidos.asc(), Estudiante.nombres.asc())
+    )
+    if ex.asignacion_id is not None:
+        stmt_est = stmt_est.where(Estudiante.asignacion_id == ex.asignacion_id)
+    alumnos = (await db.scalars(stmt_est)).all()
+    cals = (
+        await db.scalars(select(Calificacion).where(Calificacion.examen_id == ex.id))
+    ).all()
+    mapa = {c.estudiante_id: c for c in cals}
+
+    salida: list[schemas.CalificacionOut] = []
+    for est in alumnos:
+        c = mapa.get(est.id)
+        salida.append(
+            schemas.CalificacionOut(
+                id=c.id if c else None,
+                examen_id=ex.id,
+                estudiante_id=est.id,
+                numero_matricula=est.numero_matricula,
+                estudiante_nombre=est.nombre_completo,
+                estudiante_grado=est.grado,
+                nota=float(c.nota) if c else None,
+                created_at=c.created_at if c else None,
+            )
+        )
+    return salida
+
+
+@router.put("/api/portal/examenes/{examen_id}/notas")
+async def portal_guardar_notas_lote(
+    examen_id: int,
+    datos: schemas.CalificacionesLoteIn,
+    db: AsyncSession = Depends(get_db),
+    docente: Docente = Depends(requiere_docente),
+) -> dict:
+    ex = await db.get(Examen, examen_id)
+    if ex is None or ex.docente_id != docente.id:
+        raise HTTPException(status_code=404, detail="Examen no encontrado.")
+
+    stmt_ids = select(Estudiante.id).where(Estudiante.docente_id == docente.id)
+    if ex.asignacion_id is not None:
+        stmt_ids = stmt_ids.where(Estudiante.asignacion_id == ex.asignacion_id)
+    alumnos_ids = set((await db.scalars(stmt_ids)).all())
+
+    existentes = {
+        c.estudiante_id: c
+        for c in (
+            await db.scalars(select(Calificacion).where(Calificacion.examen_id == ex.id))
+        ).all()
+    }
+
+    guardados = 0
+    for item in datos.notas:
+        if item.estudiante_id not in alumnos_ids:
+            continue
+        actual = existentes.get(item.estudiante_id)
+        if actual is not None:
+            actual.nota = item.nota
+        else:
+            db.add(
+                Calificacion(
+                    examen_id=ex.id,
+                    estudiante_id=item.estudiante_id,
+                    nota=item.nota,
+                    created_at=ahora_lima(),
+                )
+            )
+        guardados += 1
+
+    await db.commit()
+    return {"ok": True, "guardados": guardados, "mensaje": f"Se guardaron {guardados} calificación(es)."}
+
+
+# ---------------------------------------------------------------------------
+# Detalle de Alumno y Observaciones (Docente)
+# ---------------------------------------------------------------------------
+@router.get("/api/portal/alumnos/{estudiante_id}/detalle")
+async def portal_detalle_alumno(
+    estudiante_id: int,
+    db: AsyncSession = Depends(get_db),
+    docente: Docente = Depends(requiere_docente),
+) -> dict:
+    est = await db.get(Estudiante, estudiante_id)
+    if est is None or est.docente_id != docente.id:
+        raise HTTPException(status_code=404, detail="Estudiante no encontrado en tu grupo.")
+
+    asistencias = (
+        await db.scalars(
+            select(AsistenciaEstudiante)
+            .where(AsistenciaEstudiante.estudiante_id == est.id)
+            .order_by(AsistenciaEstudiante.fecha.desc())
+            .limit(30)
+        )
+    ).all()
+    cals = (
+        await db.scalars(
+            select(Calificacion)
+            .join(Examen, Calificacion.examen_id == Examen.id)
+            .where(Calificacion.estudiante_id == est.id, Examen.docente_id == docente.id)
+            .order_by(Examen.fecha_evaluacion.desc())
+        )
+    ).all()
+    obs = (
+        await db.scalars(
+            select(ObservacionEstudiante)
+            .where(ObservacionEstudiante.estudiante_id == est.id)
+            .order_by(ObservacionEstudiante.fecha.desc(), ObservacionEstudiante.id.desc())
+        )
+    ).all()
+
+    vig, dias_rest, permite = evaluar_vigencia(est)
+    return {
+        "estudiante": schemas.EstudiantePortalOut(
+            id=est.id,
+            numero_matricula=est.numero_matricula,
+            nombres=est.nombres,
+            apellidos=est.apellidos,
+            nombre_completo=est.nombre_completo,
+            programa=(est.programa or PROGRAMA_MATEMATICAS),  # type: ignore[arg-type]
+            nivel=(est.nivel or NIVEL_PRIMARIA),  # type: ignore[arg-type]
+            grado=est.grado,
+            edad=est.edad,
+            fecha_comienzo=est.fecha_comienzo,
+            fecha_finalizacion=est.fecha_finalizacion,
+            docente_id=est.docente_id,
+            asignacion_id=est.asignacion_id,
+            modulo_nombre=est.modulo_nombre,
+            horario_texto=est.horario_texto,
+            qr_token=est.qr_token,
+            qr_activo=bool(est.qr_activo),
+            estado_vigencia=vig,  # type: ignore[arg-type]
+            dias_gracia_restantes=dias_rest,
+            permite_escaneo=permite,
+            total_observaciones=len(obs),
+        ).model_dump(),
+        "asistencias": [_asistencia_est_out(a).model_dump() for a in asistencias],
+        "calificaciones": [
+            {
+                "examen_id": c.examen_id,
+                "examen_titulo": c.examen.titulo if c.examen else "",
+                "fecha_evaluacion": c.examen.fecha_evaluacion if c.examen else None,
+                "nota": float(c.nota),
+            }
+            for c in cals
+        ],
+        "observaciones": [
+            schemas.ObservacionOut(
+                id=o.id,
+                estudiante_id=o.estudiante_id,
+                estudiante_nombre=est.nombre_completo,
+                docente_id=o.docente_id,
+                docente_nombre=o.docente.nombre_completo if o.docente else "",
+                fecha=o.fecha,
+                comentario=o.comentario,
+                created_at=o.created_at,
+            ).model_dump()
+            for o in obs
+        ],
+    }
+
+
+@router.get(
+    "/api/portal/alumnos/{estudiante_id}/observaciones",
+    response_model=list[schemas.ObservacionOut],
+)
+async def portal_listar_observaciones(
+    estudiante_id: int,
+    db: AsyncSession = Depends(get_db),
+    docente: Docente = Depends(requiere_docente),
+) -> list[schemas.ObservacionOut]:
+    est = await db.get(Estudiante, estudiante_id)
+    if est is None or est.docente_id != docente.id:
+        raise HTTPException(status_code=404, detail="Estudiante no encontrado en tu grupo.")
+    obs = (
+        await db.scalars(
+            select(ObservacionEstudiante)
+            .where(ObservacionEstudiante.estudiante_id == est.id)
+            .order_by(ObservacionEstudiante.fecha.desc(), ObservacionEstudiante.id.desc())
+        )
+    ).all()
+    return [
+        schemas.ObservacionOut(
+            id=o.id,
+            estudiante_id=o.estudiante_id,
+            estudiante_nombre=est.nombre_completo,
+            docente_id=o.docente_id,
+            docente_nombre=o.docente.nombre_completo if o.docente else "",
+            fecha=o.fecha,
+            comentario=o.comentario,
+            created_at=o.created_at,
+        )
+        for o in obs
+    ]
+
+
+@router.post(
+    "/api/portal/alumnos/{estudiante_id}/observaciones",
+    response_model=schemas.ObservacionOut,
+    status_code=201,
+)
+async def portal_crear_observacion(
+    estudiante_id: int,
+    datos: schemas.ObservacionCreate,
+    db: AsyncSession = Depends(get_db),
+    docente: Docente = Depends(requiere_docente),
+) -> schemas.ObservacionOut:
+    est = await db.get(Estudiante, estudiante_id)
+    if est is None or est.docente_id != docente.id:
+        raise HTTPException(status_code=404, detail="Estudiante no encontrado en tu grupo.")
+    obs = ObservacionEstudiante(
+        estudiante_id=est.id,
+        docente_id=docente.id,
+        fecha=datos.fecha or hoy_lima(),
+        comentario=datos.comentario,
+        created_at=ahora_lima(),
+    )
+    db.add(obs)
+    await db.commit()
+    await db.refresh(obs)
+    return schemas.ObservacionOut(
+        id=obs.id,
+        estudiante_id=obs.estudiante_id,
+        estudiante_nombre=est.nombre_completo,
+        docente_id=obs.docente_id,
+        docente_nombre=docente.nombre_completo,
+        fecha=obs.fecha,
+        comentario=obs.comentario,
+        created_at=obs.created_at,
+    )
+
+
+@router.delete("/api/portal/observaciones/{obs_id}")
+async def portal_eliminar_observacion(
+    obs_id: int,
+    db: AsyncSession = Depends(get_db),
+    docente: Docente = Depends(requiere_docente),
+) -> dict:
+    obs = await db.get(ObservacionEstudiante, obs_id)
+    if obs is None or obs.docente_id != docente.id:
+        raise HTTPException(status_code=404, detail="Observación no encontrada.")
+    await db.delete(obs)
+    await db.commit()
+    return {"ok": True, "mensaje": "Observación eliminada."}
+
+
+@router.get("/api/portal/export")
+async def portal_exportar_grupo(
+    desde: Optional[date] = Query(None),
+    hasta: Optional[date] = Query(None),
+    asignacion_id: Optional[int] = Query(None),
+    db: AsyncSession = Depends(get_db),
+    docente: Docente = Depends(requiere_docente),
+) -> Response:
+    await sincronizar_vigencia_estudiantes(db)
+    asig = await _validar_bloque_docente(db, docente.id, asignacion_id)
+    fecha_desde = desde or hoy_lima().replace(day=1)
+    fecha_hasta = hasta or hoy_lima()
+
+    stmt_est = (
+        select(Estudiante)
+        .where(Estudiante.docente_id == docente.id)
+        .order_by(Estudiante.apellidos.asc(), Estudiante.nombres.asc())
+    )
+    if asignacion_id is not None:
+        stmt_est = stmt_est.where(Estudiante.asignacion_id == asignacion_id)
+    alumnos = (await db.scalars(stmt_est)).all()
+
+    stmt_a = (
+        select(AsistenciaEstudiante)
+        .join(Estudiante, AsistenciaEstudiante.estudiante_id == Estudiante.id)
+        .where(
+            Estudiante.docente_id == docente.id,
+            AsistenciaEstudiante.fecha >= fecha_desde,
+            AsistenciaEstudiante.fecha <= fecha_hasta,
+        )
+        .order_by(AsistenciaEstudiante.fecha.desc(), AsistenciaEstudiante.id.desc())
+    )
+    if asignacion_id is not None:
+        stmt_a = stmt_a.where(AsistenciaEstudiante.asignacion_id == asignacion_id)
+    asistencias = (await db.scalars(stmt_a)).all()
+
+    stmt_ex = (
+        select(Examen)
+        .where(Examen.docente_id == docente.id)
+        .order_by(Examen.fecha_evaluacion.asc(), Examen.id.asc())
+    )
+    if asignacion_id is not None:
+        stmt_ex = stmt_ex.where(Examen.asignacion_id == asignacion_id)
+    examenes = (await db.scalars(stmt_ex)).all()
+
+    ex_ids = [e.id for e in examenes]
+    calificaciones = (
+        await db.scalars(select(Calificacion).where(Calificacion.examen_id.in_(ex_ids)))
+    ).all() if ex_ids else []
+
+    etiqueta = docente.nombre_completo
+    if asig is not None:
+        etiqueta = f"{docente.nombre_completo} · {asig.etiqueta_bloque}"
+
+    contenido = await run_in_threadpool(
+        utils_excel.exportar_grupo_docente,
+        etiqueta,
+        [_estudiante_scanner_out(e).model_dump() for e in alumnos],
+        [_asistencia_est_out(a).model_dump() for a in asistencias],
+        [{"id": ex.id, "titulo": ex.titulo, "fecha_evaluacion": ex.fecha_evaluacion} for ex in examenes],
+        [{"estudiante_id": c.estudiante_id, "examen_id": c.examen_id, "nota": float(c.nota)} for c in calificaciones],
+        f"{fecha_desde.strftime('%d/%m/%Y')} al {fecha_hasta.strftime('%d/%m/%Y')}",
+    )
+    nombre = f"grupo_{docente.qr_token}_{hoy_lima().strftime('%Y%m%d')}.xlsx"
+    return Response(
+        content=contenido,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": f'attachment; filename="{nombre}"',
+            "Content-Length": str(len(contenido)),
+        },
+    )

@@ -1,0 +1,676 @@
+"""Suite de pruebas no destructiva del Módulo Académico y Estudiantil en Docker.
+
+Verifica:
+- Horarios base precargados (08:00-10:00, 10:15-12:15, 14:00-16:00) y personalizados
+- Módulos (PRIMARIA / SECUNDARIA) y asignaciones docentes sin solape en mismo horario
+- Control de vacantes en vivo (ocupación vigente, bloqueo sin vacantes, liberación al vencer)
+- Validación en cascada Nivel -> Grado
+- Roles DIRECTORA, ADMIN y DOCENTE (aislamiento de datos y selector de bloques)
+- Matrícula, privacidad de QR (EST-XXXXXXXX), credencial PNG en memoria
+- Regla de caducidad a los 30 días (VIGENTE, GRACIA, CADUCADO con bloqueo y preservación)
+- Escáner QR estudiantil por bloque, anti-duplicados, exámenes, notas, obs. y Excel
+"""
+
+import asyncio
+import io
+import os
+import sys
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+import httpx
+from openpyxl import Workbook
+
+BASE = os.environ.get("BASE", "http://localhost:8000")
+TZ = ZoneInfo("America/Lima")
+MARCA = datetime.now(TZ).strftime("%H%M%S")
+RES: list[tuple[str, bool, str]] = []
+CREADOS: dict[str, list[int]] = {
+    "docentes": [],
+    "estudiantes": [],
+    "asignaciones": [],
+    "modulos": [],
+    "horarios": [],
+}
+
+
+def check(nombre: str, ok: bool, extra: str = "") -> None:
+    RES.append((nombre, bool(ok), extra))
+    print(("OK    " if ok else "FALLA ") + f"· {nombre}" + (f" · {extra}" if extra else ""))
+
+
+async def limpiar(c: httpx.AsyncClient, h_dir: dict) -> None:
+    for eid in CREADOS["estudiantes"]:
+        await c.delete(f"/api/estudiantes/{eid}", headers=h_dir)
+    for aid in CREADOS["asignaciones"]:
+        await c.delete(f"/api/asignaciones/{aid}", headers=h_dir)
+    for mid in CREADOS["modulos"]:
+        await c.delete(f"/api/modulos/{mid}", headers=h_dir)
+    for hid in CREADOS["horarios"]:
+        await c.delete(f"/api/horarios/{hid}", headers=h_dir)
+    for did in CREADOS["docentes"]:
+        await c.delete(f"/api/docentes/{did}/eliminar", headers=h_dir)
+    print(
+        f"\nLIMPIEZA: {len(CREADOS['estudiantes'])} est, {len(CREADOS['asignaciones'])} asig, "
+        f"{len(CREADOS['modulos'])} mod, {len(CREADOS['horarios'])} hor, {len(CREADOS['docentes'])} doc borrados."
+    )
+
+
+async def main() -> None:
+    hoy = datetime.now(TZ).date()
+    print(f"BASE={BASE} · marca={MARCA} · hoy={hoy}")
+
+    h_dir: dict[str, str] = {}
+    async with httpx.AsyncClient(base_url=BASE, timeout=60) as c:
+        try:
+            # 1. Estáticos y vistas nuevas
+            r = await c.get("/static/js/academico.js")
+            check("academico.js servido", r.status_code == 200 and len(r.content) > 5000, str(r.status_code))
+            r = await c.get("/")
+            check(
+                "GET / contiene vistas de Matematicas, Neurokids, portal y WhatsApp",
+                r.status_code == 200
+                and "view-programa" in r.text
+                and 'data-nav="matematicas"' in r.text
+                and 'data-nav="neurokids"' in r.text
+                and "neurokidsListaCard" in r.text
+                and "view-portal-alumnos" in r.text
+                and "51979097247" in r.text,
+                str(r.status_code),
+            )
+
+            # 2. Login Directora y Admin
+            r = await c.post("/api/auth/login", json={"email": "directora@academia.pe", "password": "Directora123"})
+            check("login directora", r.status_code == 200, str(r.status_code))
+            if r.status_code != 200:
+                return
+            h_dir = {"Authorization": f"Bearer {r.json()['access_token']}"}
+
+            r = await c.post("/api/auth/login", json={"email": "admin@academia.pe", "password": "Admin123"})
+            check("login admin", r.status_code == 200, str(r.status_code))
+            h_adm = {"Authorization": f"Bearer {r.json()['access_token']}"} if r.status_code == 200 else {}
+
+            # 3. Horarios base precargados + horario personalizado + módulos + asignaciones
+            r = await c.get("/api/horarios", headers=h_dir)
+            horarios = r.json()
+            rangos = {h["rango_texto"] for h in horarios}
+            check(
+                "3 horarios base precargados",
+                {"08:00 - 10:00", "10:15 - 12:15", "14:00 - 16:00"}.issubset(rangos),
+                str(sorted(rangos)),
+            )
+            hor_1 = horarios[0]["id"]
+            hor_2 = horarios[1]["id"]
+            hor_3 = horarios[2]["id"] if len(horarios) > 2 else horarios[1]["id"]
+            hor_por_rango = {h["rango_texto"]: h for h in horarios}
+            check(
+                "horarios de cierre (10:15-12:15 y 14:00-16:00) requieren acta por defecto",
+                hor_por_rango["08:00 - 10:00"]["requiere_acta_recojo"] is False
+                and hor_por_rango["10:15 - 12:15"]["requiere_acta_recojo"] is True
+                and hor_por_rango["14:00 - 16:00"]["requiere_acta_recojo"] is True,
+                str({k: v["requiere_acta_recojo"] for k, v in hor_por_rango.items()}),
+            )
+
+            r = await c.post(
+                "/api/horarios",
+                headers=h_dir,
+                json={
+                    "nombre": f"Turno Extra {MARCA}",
+                    "hora_inicio": "18:30:00",
+                    "hora_fin": "20:00:00",
+                    "requiere_acta_recojo": True,
+                },
+            )
+            check("crear horario personalizado con acta recojo", r.status_code == 201 and r.json()["requiere_acta_recojo"] is True, str(r.status_code))
+            hor_custom_id = r.json()["id"]
+            CREADOS["horarios"].append(hor_custom_id)
+
+            r = await c.post(
+                "/api/modulos",
+                headers=h_dir,
+                json={"nombre": f"Módulo 5 · {MARCA}", "nivel": "PRIMARIA", "descripcion": "Matemática"},
+            )
+            check("crear módulo Primaria", r.status_code == 201, str(r.status_code))
+            mod_prim_id = r.json()["id"]
+            CREADOS["modulos"].append(mod_prim_id)
+
+            r = await c.post(
+                "/api/modulos",
+                headers=h_dir,
+                json={"nombre": f"Módulo 13 · {MARCA}", "nivel": "SECUNDARIA", "descripcion": "Ciencias"},
+            )
+            check("crear módulo Secundaria", r.status_code == 201, str(r.status_code))
+            mod_sec_id = r.json()["id"]
+            CREADOS["modulos"].append(mod_sec_id)
+
+            # 4. Crear dos docentes con credenciales para Portal Docente
+            email_a = f"docente.a.{MARCA}@academia.pe"
+            email_b = f"docente.b.{MARCA}@academia.pe"
+            pw = "ClaveDoc2026"
+
+            r = await c.post(
+                "/api/docentes",
+                headers=h_dir,
+                json={
+                    "nombres": "Docente A",
+                    "apellidos": f"Prueba {MARCA}",
+                    "especialidad": "Matemática",
+                    "tarifa_por_hora": 15,
+                    "activo": True,
+                    "email": email_a,
+                    "password": pw,
+                },
+            )
+            check("crear Docente A con acceso portal", r.status_code == 201 and r.json().get("tiene_acceso"), r.text[:140])
+            doc_a_id = r.json()["id"]
+            CREADOS["docentes"].append(doc_a_id)
+
+            r = await c.post(
+                "/api/docentes",
+                headers=h_dir,
+                json={
+                    "nombres": "Docente B",
+                    "apellidos": f"Prueba {MARCA}",
+                    "especialidad": "Comunicación",
+                    "tarifa_por_hora": 15,
+                    "activo": True,
+                    "email": email_b,
+                    "password": pw,
+                },
+            )
+            check("crear Docente B con acceso portal", r.status_code == 201, str(r.status_code))
+            doc_b_id = r.json()["id"]
+            CREADOS["docentes"].append(doc_b_id)
+
+            # Asignar Docente A a dos bloques distintos y validar cruce en mismo horario
+            r = await c.post(
+                "/api/asignaciones",
+                headers=h_dir,
+                json={"docente_id": doc_a_id, "modulo_id": mod_prim_id, "horario_id": hor_1, "capacidad_maxima": 2},
+            )
+            check("asignar Docente A a Módulo 5 en Turno 1 (cap=2)", r.status_code == 201, str(r.status_code))
+            asig_a1 = r.json()["id"]
+            CREADOS["asignaciones"].append(asig_a1)
+
+            r = await c.post(
+                "/api/asignaciones",
+                headers=h_dir,
+                json={"docente_id": doc_a_id, "modulo_id": mod_sec_id, "horario_id": hor_1, "capacidad_maxima": 20},
+            )
+            check("bloquear doble asignación al mismo docente en mismo horario -> 409", r.status_code == 409, r.text[:140])
+
+            r = await c.post(
+                "/api/asignaciones",
+                headers=h_dir,
+                json={"docente_id": doc_a_id, "modulo_id": mod_sec_id, "horario_id": hor_2, "capacidad_maxima": 20},
+            )
+            check("asignar Docente A a Módulo 13 en Turno 2", r.status_code == 201, str(r.status_code))
+            asig_a2 = r.json()["id"]
+            CREADOS["asignaciones"].append(asig_a2)
+
+            r = await c.post(
+                "/api/asignaciones",
+                headers=h_dir,
+                json={"docente_id": doc_b_id, "modulo_id": mod_sec_id, "horario_id": hor_1, "capacidad_maxima": 20},
+            )
+            asig_b1 = r.json()["id"]
+            CREADOS["asignaciones"].append(asig_b1)
+
+            # 3b. Programa Neurokids (Exclusivo Primaria + Acta de Compromiso 15 min)
+            r = await c.post(
+                "/api/modulos",
+                headers=h_dir,
+                json={"programa": "NEUROKIDS", "nombre": f"NK Bad {MARCA}", "nivel": "SECUNDARIA"},
+            )
+            check("rechazar módulo NEUROKIDS en SECUNDARIA -> 422", r.status_code == 422, r.text[:120])
+
+            r = await c.post(
+                "/api/modulos",
+                headers=h_dir,
+                json={"programa": "NEUROKIDS", "nombre": f"Neurokids Inicial {MARCA}", "nivel": "PRIMARIA", "descripcion": "Estimulación"},
+            )
+            check("crear módulo NEUROKIDS en PRIMARIA", r.status_code == 201 and r.json()["programa"] == "NEUROKIDS", r.text[:140])
+            mod_nk_id = r.json()["id"]
+            CREADOS["modulos"].append(mod_nk_id)
+
+            r = await c.post(
+                "/api/asignaciones",
+                headers=h_dir,
+                json={"docente_id": doc_a_id, "modulo_id": mod_nk_id, "horario_id": hor_3, "capacidad_maxima": 15},
+            )
+            check(
+                "asignar Docente A a bloque NEUROKIDS (Turno 3 con acta)",
+                r.status_code == 201 and r.json()["programa"] == "NEUROKIDS" and r.json()["requiere_acta_recojo"] is True,
+                r.text[:140],
+            )
+            asig_nk = r.json()["id"]
+            CREADOS["asignaciones"].append(asig_nk)
+
+            r = await c.post(
+                "/api/estudiantes",
+                headers=h_dir,
+                json={
+                    "programa": "NEUROKIDS",
+                    "nombres": "Thiago",
+                    "apellidos": f"ErrorSec {MARCA}",
+                    "nivel": "SECUNDARIA",
+                    "grado": "1° Secundaria",
+                    "fecha_comienzo": hoy.isoformat(),
+                    "fecha_finalizacion": (hoy + timedelta(days=30)).isoformat(),
+                    "asignacion_id": asig_nk,
+                },
+            )
+            check("rechazar estudiante NEUROKIDS en SECUNDARIA -> 422", r.status_code == 422, r.text[:120])
+
+            r = await c.post(
+                "/api/estudiantes",
+                headers=h_dir,
+                json={
+                    "programa": "NEUROKIDS",
+                    "nombres": "Valentina",
+                    "apellidos": f"Neuro {MARCA}",
+                    "nivel": "PRIMARIA",
+                    "grado": "2° Primaria",
+                    "edad": 7,
+                    "adelanto": 120,
+                    "saldo": 80,
+                    "apoderado_nombre": "María Paredes",
+                    "apoderado_telefono": "966555444",
+                    "fecha_comienzo": hoy.isoformat(),
+                    "fecha_finalizacion": (hoy + timedelta(days=30)).isoformat(),
+                    "asignacion_id": asig_nk,
+                    "genera_acta_recojo": True,
+                },
+            )
+            check("matricular estudiante NEUROKIDS con acta recojo", r.status_code == 201 and r.json()["programa"] == "NEUROKIDS" and r.json()["genera_acta_recojo"] is True, r.text[:140])
+            est_nk = r.json()
+            CREADOS["estudiantes"].append(est_nk["id"])
+
+            r = await c.get(f"/api/estudiantes/{est_nk['id']}/acta-compromiso", headers=h_dir)
+            check(
+                "GET acta-compromiso A4 contiene tolerancia 15 min y datos del menor/apoderado",
+                r.status_code == 200
+                and "Acta de Compromiso" in r.text
+                and "Neurokids" in r.text
+                and "Valentina" in r.text
+                and "María Paredes" in r.text
+                and "04:15 p. m." in r.text,
+                f"status={r.status_code}",
+            )
+
+            # Aislamiento por programa
+            r_mat = await c.get("/api/estudiantes", headers=h_dir, params={"programa": "MATEMATICAS", "q": f"Neuro {MARCA}"})
+            r_nk = await c.get("/api/estudiantes", headers=h_dir, params={"programa": "NEUROKIDS", "q": f"Neuro {MARCA}"})
+            check(
+                "aislamiento de listas entre Matemáticas y Neurokids",
+                r_mat.status_code == 200 and len(r_mat.json()) == 0 and r_nk.status_code == 200 and len(r_nk.json()) == 1,
+                f"mat={len(r_mat.json())} nk={len(r_nk.json())}",
+            )
+
+            # Login Docente A
+            r = await c.post("/api/auth/login", json={"email": email_a, "password": pw})
+            check(
+                "login Docente A -> rol DOCENTE",
+                r.status_code == 200 and r.json()["usuario"]["rol"] == "DOCENTE" and r.json()["usuario"]["docente_id"] == doc_a_id,
+                r.text[:140],
+            )
+            h_doc_a = {"Authorization": f"Bearer {r.json()['access_token']}"}
+
+            for ruta in ("/api/dashboard", "/api/estudiantes", "/api/pagos", "/api/docentes", "/api/usuarios", "/api/asignaciones"):
+                r = await c.get(ruta, headers=h_doc_a)
+                check(f"DOCENTE bloqueado en {ruta} -> 403", r.status_code == 403, str(r.status_code))
+
+            # 5. Validación cascada Nivel -> Grado
+            r = await c.post(
+                "/api/estudiantes",
+                headers=h_dir,
+                json={
+                    "nombres": "Error",
+                    "apellidos": "Grado",
+                    "nivel": "PRIMARIA",
+                    "grado": "1° Secundaria",
+                    "fecha_comienzo": hoy.isoformat(),
+                    "fecha_finalizacion": (hoy + timedelta(days=30)).isoformat(),
+                    "asignacion_id": asig_a1,
+                },
+            )
+            check("rechazar grado de Secundaria con nivel PRIMARIA -> 422", r.status_code == 422, r.text[:120])
+
+            # 6. Matrícula + Control de Vacantes en Vivo (asig_a1 tiene capacidad_maxima=2)
+            r = await c.post(
+                "/api/estudiantes",
+                headers=h_dir,
+                json={
+                    "nombres": "Mateo",
+                    "apellidos": f"Vigente {MARCA}",
+                    "nivel": "PRIMARIA",
+                    "grado": "5° Primaria",
+                    "edad": 10,
+                    "adelanto": 150.50,
+                    "saldo": 99.50,
+                    "apoderado_nombre": "Rosa Perez",
+                    "apoderado_telefono": "999111222",
+                    "fecha_comienzo": (hoy - timedelta(days=15)).isoformat(),
+                    "fecha_finalizacion": (hoy + timedelta(days=15)).isoformat(),
+                    "asignacion_id": asig_a1,
+                },
+            )
+            check("crear estudiante VIGENTE en asig_a1", r.status_code == 201 and r.json()["estado_vigencia"] == "VIGENTE", r.text[:140])
+            est_vig = r.json()
+            CREADOS["estudiantes"].append(est_vig["id"])
+            check("token estudiante EST-XXXXXXXX", est_vig["qr_token"].startswith("EST-") and len(est_vig["qr_token"]) == 12, est_vig["qr_token"])
+
+            # Credencial PNG en memoria (con Nivel, Grado, Módulo y Horario)
+            r = await c.get(f"/api/estudiantes/{est_vig['id']}/credencial", headers=h_dir)
+            check("credencial PNG estudiante en memoria", r.status_code == 200 and r.content[:4] == b"\x89PNG", f"{len(r.content)}b")
+
+            # Segundo estudiante vigente llena asig_a1 (2/2 -> 0 vacantes, semáforo ROJO)
+            r = await c.post(
+                "/api/estudiantes",
+                headers=h_dir,
+                json={
+                    "nombres": "Camila",
+                    "apellidos": f"CupoDos {MARCA}",
+                    "nivel": "PRIMARIA",
+                    "grado": "4° Primaria",
+                    "fecha_comienzo": hoy.isoformat(),
+                    "fecha_finalizacion": (hoy + timedelta(days=20)).isoformat(),
+                    "asignacion_id": asig_a1,
+                },
+            )
+            check("segundo estudiante llena cupo (2/2)", r.status_code == 201, str(r.status_code))
+            est_cupo2 = r.json()
+            CREADOS["estudiantes"].append(est_cupo2["id"])
+
+            r = await c.get("/api/asignaciones", headers=h_dir, params={"docente_id": doc_a_id})
+            a1_info = next((x for x in r.json() if x["id"] == asig_a1), None)
+            check(
+                "vacantes en vivo: 2/2 -> 0 libres (ROJO)",
+                a1_info is not None and a1_info["matriculados_actuales"] == 2 and a1_info["vacantes_disponibles"] == 0 and a1_info["semaforo"] == "ROJO",
+                str(a1_info),
+            )
+
+            # Tercer estudiante vigente en asig_a1 debe ser rechazado por falta de vacantes
+            r = await c.post(
+                "/api/estudiantes",
+                headers=h_dir,
+                json={
+                    "nombres": "Sin",
+                    "apellidos": f"Vacante {MARCA}",
+                    "nivel": "PRIMARIA",
+                    "grado": "1° Primaria",
+                    "fecha_comienzo": hoy.isoformat(),
+                    "fecha_finalizacion": (hoy + timedelta(days=10)).isoformat(),
+                    "asignacion_id": asig_a1,
+                },
+            )
+            check(
+                "bloquear matrícula sin vacantes -> 409",
+                r.status_code == 409 and "No quedan vacantes disponibles" in r.json().get("detail", ""),
+                r.text[:140],
+            )
+
+            # Estudiante vencido (GRACIA, fecha_finalizacion < hoy) NO ocupa cupo y libera vacante
+            r = await c.post(
+                "/api/estudiantes",
+                headers=h_dir,
+                json={
+                    "nombres": "Sofia",
+                    "apellidos": f"Gracia {MARCA}",
+                    "nivel": "PRIMARIA",
+                    "grado": "3° Primaria",
+                    "edad": 8,
+                    "adelanto": 100,
+                    "saldo": 50,
+                    "apoderado_nombre": "Luis Gomez",
+                    "apoderado_telefono": "988777666",
+                    "fecha_comienzo": (hoy - timedelta(days=40)).isoformat(),
+                    "fecha_finalizacion": (hoy - timedelta(days=10)).isoformat(),
+                    "asignacion_id": asig_a1,
+                },
+            )
+            est_gracia = r.json()
+            CREADOS["estudiantes"].append(est_gracia["id"])
+            check(
+                "estudiante en GRACIA (20 días restantes) no ocupa vacante vigente",
+                r.status_code == 201 and est_gracia["estado_vigencia"] == "GRACIA" and est_gracia["dias_gracia_restantes"] == 20,
+                f"estado={est_gracia.get('estado_vigencia')} dias={est_gracia.get('dias_gracia_restantes')}",
+            )
+
+            # Estudiante caducado (>30 días vencido) en bloque asig_a2
+            r = await c.post(
+                "/api/estudiantes",
+                headers=h_dir,
+                json={
+                    "nombres": "Lucas",
+                    "apellidos": f"Caducado {MARCA}",
+                    "nivel": "SECUNDARIA",
+                    "grado": "1° Secundaria",
+                    "edad": 12,
+                    "adelanto": 80,
+                    "saldo": 120,
+                    "apoderado_nombre": "Ana Ruiz",
+                    "apoderado_telefono": "977555444",
+                    "fecha_comienzo": (hoy - timedelta(days=65)).isoformat(),
+                    "fecha_finalizacion": (hoy - timedelta(days=35)).isoformat(),
+                    "asignacion_id": asig_a2,
+                },
+            )
+            est_cad = r.json()
+            CREADOS["estudiantes"].append(est_cad["id"])
+            check(
+                "estudiante CADUCADO (>30d) marca qr_activo=False",
+                r.status_code == 201 and est_cad["estado_vigencia"] == "CADUCADO" and est_cad["qr_activo"] is False,
+                f"estado={est_cad.get('estado_vigencia')} qr_activo={est_cad.get('qr_activo')}",
+            )
+
+            # Estudiante de otro docente (Docente B)
+            r = await c.post(
+                "/api/estudiantes",
+                headers=h_dir,
+                json={
+                    "nombres": "Valeria",
+                    "apellidos": f"OtroDoc {MARCA}",
+                    "nivel": "SECUNDARIA",
+                    "grado": "2° Secundaria",
+                    "fecha_comienzo": hoy.isoformat(),
+                    "fecha_finalizacion": (hoy + timedelta(days=30)).isoformat(),
+                    "asignacion_id": asig_b1,
+                },
+            )
+            est_otro = r.json()
+            CREADOS["estudiantes"].append(est_otro["id"])
+
+            if h_adm:
+                r = await c.get("/api/asignaciones", headers=h_adm)
+                check("ADMIN ve Panel de Vacantes -> 200", r.status_code == 200 and len(r.json()) >= 3, str(r.status_code))
+
+            # 7. Portal Docente A: Bloques, Alumnos por bloque y Escáner QR
+            r = await c.get("/api/portal/bloques", headers=h_doc_a)
+            bloques_doc = r.json().get("bloques", [])
+            check(
+                "Docente A obtiene sus 3 bloques (Matemáticas + Neurokids)",
+                r.status_code == 200 and len(bloques_doc) == 3 and any(b["programa"] == "NEUROKIDS" for b in bloques_doc),
+                str(len(bloques_doc)),
+            )
+
+            r = await c.post(
+                "/api/portal/asistencias/manual",
+                headers=h_doc_a,
+                json={"estudiante_id": est_nk["id"], "estado": "PRESENTE", "asignacion_id": asig_nk},
+            )
+            check("Docente A pasa lista (manual 1-toque) en Neurokids -> 200", r.status_code == 200 and r.json()["estado"] == "PRESENTE", r.text[:120])
+
+            r = await c.get("/api/portal/alumnos", headers=h_doc_a, params={"asignacion_id": asig_a1})
+            alumnos_a1 = r.json()
+            ids_a1 = {x["id"] for x in alumnos_a1}
+            check(
+                "Docente A ve solo alumnos del bloque asig_a1 y sin datos financieros",
+                r.status_code == 200
+                and est_vig["id"] in ids_a1
+                and est_cad["id"] not in ids_a1
+                and est_otro["id"] not in ids_a1
+                and "adelanto" not in alumnos_a1[0]
+                and "saldo" not in alumnos_a1[0],
+                f"ids={ids_a1}",
+            )
+
+            r = await c.get("/api/portal/alumnos/scanner", headers=h_doc_a, params={"asignacion_id": asig_a1})
+            check("precarga scanner por bloque (<150ms)", r.status_code == 200 and len(r.json()) == 3, str(len(r.json())))
+
+            # Escaneo QR en Portal Docente
+            r = await c.post(
+                "/api/portal/asistencias/escaneo",
+                headers=h_doc_a,
+                json={"qr_token": est_otro["qr_token"], "estado": "PRESENTE", "asignacion_id": asig_a1},
+            )
+            check("escaneo alumno de otro docente -> 403", r.status_code == 403, str(r.status_code))
+
+            r = await c.post(
+                "/api/portal/asistencias/escaneo",
+                headers=h_doc_a,
+                json={"qr_token": est_vig["qr_token"], "estado": "PRESENTE", "asignacion_id": asig_a1},
+            )
+            check("escaneo alumno VIGENTE en bloque asig_a1 -> 200", r.status_code == 200 and r.json()["asistencia"]["estado"] == "PRESENTE", r.text[:140])
+
+            r = await c.post(
+                "/api/portal/asistencias/escaneo",
+                headers=h_doc_a,
+                json={"qr_token": est_vig["qr_token"], "estado": "PRESENTE", "asignacion_id": asig_a1},
+            )
+            check("anti-duplicado mismo estudiante mismo día y bloque -> 409", r.status_code == 409, str(r.status_code))
+
+            r = await c.post(
+                "/api/portal/asistencias/escaneo",
+                headers=h_doc_a,
+                json={"qr_token": est_gracia["qr_token"], "estado": "TARDANZA", "asignacion_id": asig_a1},
+            )
+            check(
+                "escaneo alumno en GRACIA permite ingreso con aviso",
+                r.status_code == 200 and "GRACIA" in r.json().get("aviso", "").upper(),
+                r.json().get("aviso", ""),
+            )
+
+            r = await c.post(
+                "/api/portal/asistencias/escaneo",
+                headers=h_doc_a,
+                json={"qr_token": est_cad["qr_token"], "estado": "PRESENTE", "asignacion_id": asig_a2},
+            )
+            check(
+                "escaneo alumno CADUCADO (>30d) -> 403 bloqueado",
+                r.status_code == 403 and "CADUCADO" in r.json().get("detail", ""),
+                r.text[:140],
+            )
+
+            r = await c.get(f"/api/estudiantes/{est_cad['id']}", headers=h_dir)
+            check("historial y saldos intactos tras caducar", r.status_code == 200 and float(r.json()["saldo"]) == 120.0, str(r.status_code))
+
+            # 8. Exámenes, Calificaciones y Observaciones por bloque
+            r = await c.post(
+                "/api/portal/examenes",
+                headers=h_doc_a,
+                json={
+                    "titulo": f"Parcial {MARCA}",
+                    "descripcion": "Unidades 1 y 2",
+                    "fecha_evaluacion": hoy.isoformat(),
+                    "archivo_url": "https://drive.google.com/file/d/ejemplo",
+                    "asignacion_id": asig_a1,
+                },
+            )
+            check("crear examen por bloque con enlace Drive", r.status_code == 201 and r.json()["asignacion_id"] == asig_a1, str(r.status_code))
+            ex_id = r.json()["id"]
+
+            r = await c.put(
+                f"/api/portal/examenes/{ex_id}/notas",
+                headers=h_doc_a,
+                json={
+                    "notas": [
+                        {"estudiante_id": est_vig["id"], "nota": 18.5},
+                        {"estudiante_id": est_gracia["id"], "nota": 16.0},
+                    ]
+                },
+            )
+            check("guardar calificaciones en lote", r.status_code == 200 and r.json()["guardados"] == 2, r.text[:120])
+
+            r = await c.post(
+                f"/api/portal/alumnos/{est_vig['id']}/observaciones",
+                headers=h_doc_a,
+                json={"fecha": hoy.isoformat(), "comentario": "Excelente participación en clase."},
+            )
+            check("registrar observación del alumno", r.status_code == 201, str(r.status_code))
+
+            r = await c.get(f"/api/portal/alumnos/{est_vig['id']}/detalle", headers=h_doc_a)
+            det = r.json()
+            check(
+                "ficha alumno consolida asistencias, notas y observaciones",
+                r.status_code == 200
+                and len(det["asistencias"]) == 1
+                and len(det["calificaciones"]) == 1
+                and len(det["observaciones"]) == 1,
+                f"a={len(det.get('asistencias', []))} c={len(det.get('calificaciones', []))} o={len(det.get('observaciones', []))}",
+            )
+
+            # 9. Reportes académicos + Exportaciones e Importación Excel (.xlsx)
+            r = await c.get(
+                "/api/academico/reportes",
+                headers=h_dir,
+                params={"desde": hoy.replace(day=1).isoformat(), "hasta": hoy.isoformat()},
+            )
+            check(
+                "GET /api/academico/reportes -> 200",
+                r.status_code == 200 and "resumen" in r.json() and "observaciones" in r.json(),
+                str(r.status_code),
+            )
+
+            for ruta_xlsx, headers_u, etiqueta in (
+                (f"/api/portal/export?asignacion_id={asig_a1}", h_doc_a, "Excel grupo docente filtrado por bloque"),
+                ("/api/estudiantes/export?programa=MATEMATICAS", h_dir, "Excel estudiantes Matemáticas"),
+                ("/api/estudiantes/export?programa=NEUROKIDS", h_dir, "Excel estudiantes Neurokids"),
+                ("/api/estudiantes/plantilla", h_dir, "Plantilla Excel estudiantes"),
+                ("/api/academico/reportes/export?programa=NEUROKIDS", h_dir, "Excel reporte académico Neurokids"),
+            ):
+                r = await c.get(ruta_xlsx, headers=headers_u)
+                check(etiqueta, r.status_code == 200 and r.content[:2] == b"PK", f"{len(r.content)}b")
+
+            wb = Workbook()
+            ws = wb.active
+            ws.append([
+                "numero_matricula", "nombres", "apellidos", "nivel", "grado", "edad",
+                "adelanto", "saldo", "apoderado_nombre", "apoderado_telefono",
+                "fecha_comienzo", "fecha_finalizacion", "docente_nombre",
+            ])
+            mat_imp = f"IMP-{MARCA}"
+            ws.append([
+                mat_imp, "Camila", f"Importada {MARCA}", "PRIMARIA", "6° Primaria", 11,
+                200, 50, "Pedro Import", "911222333",
+                hoy.isoformat(), (hoy + timedelta(days=30)).isoformat(), f"Docente A Prueba {MARCA}",
+            ])
+            buf = io.BytesIO()
+            wb.save(buf)
+            wb.close()
+
+            r = await c.post(
+                "/api/estudiantes/import",
+                headers=h_dir,
+                files={"archivo": ("estudiantes.xlsx", buf.getvalue(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+            )
+            check("importar estudiantes desde Excel", r.status_code == 200 and r.json().get("creados") == 1, r.text[:140])
+
+            r = await c.get("/api/estudiantes", headers=h_dir, params={"q": mat_imp})
+            if r.status_code == 200 and r.json():
+                CREADOS["estudiantes"].append(r.json()[0]["id"])
+                check("estudiante importado asignado correctamente", r.json()[0]["docente_id"] == doc_a_id, str(r.json()[0]["docente_id"]))
+            else:
+                check("estudiante importado encontrado", False, str(r.status_code))
+
+        finally:
+            if h_dir:
+                await limpiar(c, h_dir)
+
+    fallas = sum(1 for _, ok, _ in RES if not ok)
+    print(f"\nRESUMEN ACADEMICO: {len(RES) - fallas} OK / {fallas} fallas")
+    sys.exit(1 if fallas else 0)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

@@ -1,0 +1,322 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Acta de Compromiso de Recojo · {{ estudiante.nombre_completo }}</title>
+    <style>
+      @page {
+        size: A4 portrait;
+        margin: 16mm 18mm;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: #f1f5f9;
+        color: #0f172a;
+        font-family: "Segoe UI", Roboto, Arial, sans-serif;
+        font-size: 13px;
+        line-height: 1.55;
+      }
+      .toolbar {
+        max-width: 210mm;
+        margin: 14px auto 0;
+        padding: 0 12px;
+        display: flex;
+        justify-content: flex-end;
+        gap: 8px;
+      }
+      .btn {
+        border: 1px solid #cbd5e1;
+        background: #ffffff;
+        color: #0f172a;
+        padding: 9px 16px;
+        border-radius: 8px;
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .btn-primary {
+        border-color: #059669;
+        background: #059669;
+        color: #ffffff;
+      }
+      .sheet {
+        max-width: 210mm;
+        min-height: 297mm;
+        margin: 14px auto 28px;
+        background: #ffffff;
+        padding: 20mm 18mm;
+        box-shadow: 0 10px 30px rgba(15, 23, 42, 0.08);
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+      }
+      .header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        border-bottom: 2px solid #0f172a;
+        padding-bottom: 12px;
+        margin-bottom: 18px;
+      }
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+      }
+      .brand img {
+        height: 48px;
+        width: auto;
+        object-fit: contain;
+      }
+      .brand h1 {
+        margin: 0;
+        font-size: 18px;
+        letter-spacing: 0.04em;
+        text-transform: uppercase;
+      }
+      .brand p {
+        margin: 2px 0 0;
+        font-size: 11px;
+        color: #475569;
+      }
+      .doc-meta {
+        text-align: right;
+        font-size: 11px;
+        color: #334155;
+      }
+      .title {
+        text-align: center;
+        font-size: 17px;
+        font-weight: 800;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        margin: 8px 0 6px;
+      }
+      .subtitle {
+        text-align: center;
+        font-size: 12px;
+        color: #475569;
+        margin: 0 0 18px;
+      }
+      .box {
+        border: 1px solid #cbd5e1;
+        border-radius: 6px;
+        padding: 12px 14px;
+        margin-bottom: 14px;
+      }
+      .box-title {
+        margin: 0 0 8px;
+        font-size: 11px;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        color: #059669;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 8px 18px;
+      }
+      .field-label {
+        font-size: 10px;
+        text-transform: uppercase;
+        color: #64748b;
+        font-weight: 700;
+      }
+      .field-value {
+        font-size: 13px;
+        font-weight: 600;
+        color: #0f172a;
+      }
+      .highlight {
+        background: #f8fafc;
+        border-left: 4px solid #059669;
+        padding: 12px 14px;
+        margin: 14px 0;
+        font-size: 13px;
+        text-align: justify;
+      }
+      .clauses {
+        margin: 10px 0 0;
+        padding-left: 18px;
+        font-size: 12.5px;
+        text-align: justify;
+      }
+      .clauses li {
+        margin-bottom: 8px;
+      }
+      .signatures {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 36px;
+        margin-top: 48px;
+        padding-top: 12px;
+      }
+      .sig-block {
+        text-align: center;
+      }
+      .sig-line {
+        border-top: 1px solid #0f172a;
+        padding-top: 6px;
+        font-size: 12px;
+        font-weight: 700;
+      }
+      .sig-sub {
+        font-size: 11px;
+        color: #475569;
+        margin-top: 2px;
+      }
+      .footer {
+        margin-top: 22px;
+        border-top: 1px solid #e2e8f0;
+        padding-top: 8px;
+        display: flex;
+        justify-content: space-between;
+        font-size: 10px;
+        color: #64748b;
+      }
+      @media print {
+        body {
+          background: #ffffff;
+        }
+        .toolbar {
+          display: none !important;
+        }
+        .sheet {
+          margin: 0;
+          padding: 0;
+          min-height: auto;
+          box-shadow: none;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="toolbar">
+      <button type="button" class="btn" onclick="window.close()">Cerrar</button>
+      <button type="button" class="btn btn-primary" onclick="window.print()">Imprimir / Guardar PDF</button>
+    </div>
+
+    <article class="sheet">
+      <div>
+        <header class="header">
+          <div class="brand">
+            <img src="/static/img/logo.png" alt="Logo" onerror="this.style.display='none'" />
+            <div>
+              <h1>Neurociencias</h1>
+              <p>Centro de Formación Académica · Control de Matrícula y Recojo</p>
+            </div>
+          </div>
+          <div class="doc-meta">
+            <div><strong>Matrícula:</strong> {{ estudiante.numero_matricula }}</div>
+            <div><strong>Fecha de matrícula:</strong> {{ fecha_matricula }}</div>
+            <div><strong>Programa:</strong> {{ programa_etiqueta }}</div>
+          </div>
+        </header>
+
+        <h2 class="title">Acta de Compromiso de Recojo Puntual</h2>
+        <p class="subtitle">Tolerancia máxima de 15 minutos posteriores a la hora de salida</p>
+
+        <section class="box">
+          <p class="box-title">Datos del Estudiante</p>
+          <div class="grid">
+            <div>
+              <div class="field-label">Nombres y apellidos</div>
+              <div class="field-value">{{ estudiante.nombre_completo }}</div>
+            </div>
+            <div>
+              <div class="field-label">Nivel y grado</div>
+              <div class="field-value">{{ estudiante.nivel }} · {{ estudiante.grado }}</div>
+            </div>
+            <div>
+              <div class="field-label">Programa / Módulo</div>
+              <div class="field-value">{{ programa_etiqueta }} · {{ modulo_nombre }}</div>
+            </div>
+            <div>
+              <div class="field-label">Docente a cargo</div>
+              <div class="field-value">{{ docente_nombre }}</div>
+            </div>
+            <div>
+              <div class="field-label">Horario de clases (Salida)</div>
+              <div class="field-value">{{ horario_texto }} (Salida: {{ hora_salida }})</div>
+            </div>
+            <div>
+              <div class="field-label">Hora límite de recojo (+15 min)</div>
+              <div class="field-value">{{ hora_limite_recojo }}</div>
+            </div>
+          </div>
+        </section>
+
+        <section class="box">
+          <p class="box-title">Datos del Padre, Madre o Apoderado</p>
+          <div class="grid">
+            <div>
+              <div class="field-label">Nombre completo del apoderado</div>
+              <div class="field-value">{{ apoderado_nombre }}</div>
+            </div>
+            <div>
+              <div class="field-label">Teléfono de contacto</div>
+              <div class="field-value">{{ apoderado_telefono }}</div>
+            </div>
+          </div>
+        </section>
+
+        <div class="highlight">
+          Yo, <strong>{{ apoderado_nombre }}</strong>, padre, madre o apoderado(a) legal del menor
+          <strong>{{ estudiante.nombre_completo }}</strong>, matriculado en el programa
+          <strong>{{ programa_etiqueta }}</strong> ({{ estudiante.nivel }} · {{ estudiante.grado }}),
+          declaro haber sido informado(a) del horario de salida establecido y me comprometo a cumplir
+          con las siguientes disposiciones:
+        </div>
+
+        <ol class="clauses">
+          <li>
+            <strong>Puntualidad en el recojo:</strong> Recoger puntualmente al estudiante al finalizar
+            su turno de clases (<strong>{{ hora_salida }}</strong>), contando con un plazo máximo de
+            tolerancia de <strong>15 minutos</strong> (hasta las <strong>{{ hora_limite_recojo }}</strong>)
+            debido al cierre operativo de las instalaciones de la institución.
+          </li>
+          <li>
+            <strong>Comunicación oportuna:</strong> En caso de fuerza mayor o eventual retraso excepcional,
+            informar con anticipación a Dirección o al teléfono institucional para coordinar las medidas
+            de resguardo pertinentes.
+          </li>
+          <li>
+            <strong>Autorización de terceros:</strong> Si otra persona autorizada acude a recoger al
+            menor, deberá ser comunicada previamente por el apoderado titular y presentar su documento de
+            identidad vigente.
+          </li>
+          <li>
+            <strong>Vigencia de matrícula:</strong> La presente acta rige durante todo el periodo de
+            matrícula del estudiante (del {{ estudiante.fecha_comienzo.strftime('%d/%m/%Y') }} al
+            {{ estudiante.fecha_finalizacion.strftime('%d/%m/%Y') }}).
+          </li>
+        </ol>
+      </div>
+
+      <div>
+        <div class="signatures">
+          <div class="sig-block">
+            <div class="sig-line">Firma del Padre / Apoderado</div>
+            <div class="sig-sub">{{ apoderado_nombre }}</div>
+            <div class="sig-sub">DNI N°: ________________________</div>
+          </div>
+          <div class="sig-block">
+            <div class="sig-line">Dirección · Neurociencias</div>
+            <div class="sig-sub">Visto bueno y sello institucional</div>
+            <div class="sig-sub">Fecha: {{ fecha_emision }}</div>
+          </div>
+        </div>
+
+        <footer class="footer">
+          <span>Neurociencias · Documento de compromiso institucional</span>
+          <span>Código QR estudiante: {{ estudiante.qr_token }}</span>
+        </footer>
+      </div>
+    </article>
+  </body>
+</html>

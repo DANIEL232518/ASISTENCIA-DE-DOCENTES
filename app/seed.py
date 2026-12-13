@@ -6,15 +6,15 @@ Se ejecuta de forma idempotente al arrancar la aplicación.
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import datetime, time
 
 from sqlalchemy import func, select
 from starlette.concurrency import run_in_threadpool
 
 from .auth import hash_password
 from .database import SessionLocal
-from .models import ROL_ADMIN, ROL_DIRECTORA, Docente, Usuario
-from .utils_qr import asegurar_avatar, generar_iconos_pwa
+from .models import ROL_ADMIN, ROL_DIRECTORA, ROL_DOCENTE, Docente, Horario, Usuario
+from .utils_qr import asegurar_avatar, generar_iconos_pwa, nuevo_qr_token, vigencia_qr
 
 logger = logging.getLogger("asistencia.seed")
 
@@ -32,6 +32,19 @@ CUENTA_ADMIN = {
     "password": "Admin123",
     "rol": ROL_ADMIN,
 }
+CUENTA_DOCENTE_DEMO = {
+    "nombres": "Carlos",
+    "apellidos": "Mendoza",
+    "especialidad": "Matemática y Ciencias",
+    "email": "docente@academia.pe",
+    "password": "Docente123",
+    "tarifa_por_hora": 15.0,
+}
+HORARIOS_BASE = (
+    ("Turno 1", time(8, 0), time(10, 0), False),
+    ("Turno 2", time(10, 15), time(12, 15), True),
+    ("Turno 3", time(14, 0), time(16, 0), True),
+)
 
 # Nombres que usaban las versiones anteriores. Si una cuenta base todavía tiene
 # uno de estos, se renombra con los datos reales; si ya fue personalizada, se
@@ -133,10 +146,46 @@ async def seed() -> None:
     try:
         async with SessionLocal() as db:
             total = await db.scalar(select(func.count()).select_from(Usuario))
+            total_docentes = await db.scalar(select(func.count()).select_from(Docente))
             if not total:
                 await crear_si_falta(db, CUENTA_DIRECTORA)
                 await crear_si_falta(db, CUENTA_ADMIN)
+                if not total_docentes:
+                    demo = Docente(
+                        nombres=CUENTA_DOCENTE_DEMO["nombres"],
+                        apellidos=CUENTA_DOCENTE_DEMO["apellidos"],
+                        especialidad=CUENTA_DOCENTE_DEMO["especialidad"],
+                        qr_token=nuevo_qr_token(),
+                        qr_vigencia=vigencia_qr(),
+                        activo=True,
+                        tarifa_por_hora=CUENTA_DOCENTE_DEMO["tarifa_por_hora"],
+                        email=CUENTA_DOCENTE_DEMO["email"],
+                        password_hash=hash_password(CUENTA_DOCENTE_DEMO["password"]),
+                        rol=ROL_DOCENTE,
+                        foto_path="",
+                        credencial_path="",
+                        creado_en=datetime.utcnow(),
+                    )
+                    db.add(demo)
+                    await db.commit()
+                    logger.info("Docente demo creado: %s", CUENTA_DOCENTE_DEMO["email"])
             await actualizar_cuentas_base(db)
+
+            total_horarios = await db.scalar(select(func.count()).select_from(Horario))
+            if not total_horarios:
+                for nombre, hi, hf, req_acta in HORARIOS_BASE:
+                    db.add(
+                        Horario(
+                            nombre=nombre,
+                            hora_inicio=hi,
+                            hora_fin=hf,
+                            requiere_acta_recojo=req_acta,
+                            activo=True,
+                            created_at=datetime.utcnow(),
+                        )
+                    )
+                await db.commit()
+                logger.info("Horarios base precargados (%s turnos)", len(HORARIOS_BASE))
     except Exception:  # noqa: BLE001
         logger.exception("Error al crear las cuentas por defecto")
         raise

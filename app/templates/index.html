@@ -55,14 +55,21 @@
   <!-- Navegación -->
   <nav class="mx-auto max-w-6xl overflow-x-auto px-3 pb-2 sm:px-5">
     <div class="flex w-max items-center gap-1 rounded-full bg-slate-100 p-1 dark:bg-slate-900">
-      <button class="nav-pill" data-nav="dashboard">Inicio</button>
-      <button class="nav-pill" data-nav="escanear">Escanear QR</button>
-      <button class="nav-pill" data-nav="historial">Historial</button>
+      <button class="nav-pill" data-nav="dashboard" data-solo-direccion-admin>Inicio</button>
+      <button class="nav-pill" data-nav="escanear" data-solo-direccion-admin>Escanear QR</button>
+      <button class="nav-pill" data-nav="historial" data-solo-direccion-admin>Historial</button>
       <button class="nav-pill" data-nav="pagos" data-solo-directora>Pagos</button>
-      <button class="nav-pill" data-nav="credenciales">Credenciales</button>
-      <button class="nav-pill" data-nav="programar">Horarios</button>
+      <button class="nav-pill" data-nav="credenciales" data-solo-direccion-admin>Credenciales</button>
+      <button class="nav-pill" data-nav="programar" data-solo-direccion-admin>Horarios</button>
       <button class="nav-pill" data-nav="docentes" data-solo-directora>Docentes</button>
+      <button class="nav-pill" data-nav="matematicas" data-solo-direccion-admin>Matemáticas</button>
+      <button class="nav-pill" data-nav="neurokids" data-solo-direccion-admin>Neurokids</button>
+      <button class="nav-pill" data-nav="reportes-academicos" data-solo-direccion-admin>Reportes Acad.</button>
       <button class="nav-pill" data-nav="usuarios" data-solo-directora>Administrativos</button>
+
+      <button class="nav-pill" data-nav="portal-alumnos" data-solo-docente hidden>Mis Alumnos</button>
+      <button class="nav-pill" data-nav="portal-escanear" data-solo-docente hidden>Escáner Alumnos</button>
+      <button class="nav-pill" data-nav="portal-examenes" data-solo-docente hidden>Exámenes y Notas</button>
     </div>
   </nav>
 </header>
@@ -152,6 +159,18 @@
                 <path d="M12 12a5 5 0 1 0 0-10 5 5 0 0 0 0 10Zm0 2c-4.4 0-8 2.2-8 5v1a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-1c0-2.8-3.6-5-8-5Z" />
               </svg>
               Docentes (máx. 40)
+            </button>
+            <button data-nav="matematicas" data-solo-direccion-admin class="btn-soft justify-start">
+              <svg viewBox="0 0 24 24" class="h-5 w-5 fill-current" aria-hidden="true">
+                <path d="M12 3 1 9l11 6 9-4.91V17h2V9L12 3Zm-6.82 9.48L12 16.2l6.82-3.72L19 16c0 2.21-3.13 4-7 4s-7-1.79-7-4l.18-3.52Z" />
+              </svg>
+              Programa Matemáticas
+            </button>
+            <button data-nav="neurokids" data-solo-direccion-admin class="btn-soft justify-start">
+              <svg viewBox="0 0 24 24" class="h-5 w-5 fill-current" aria-hidden="true">
+                <path d="M4 5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5Zm3 2v2h10V7H7Zm0 4v2h10v-2H7Zm0 4v2h6v-2H7Z" />
+              </svg>
+              Programa Neurokids (Primaria)
             </button>
             <button data-nav="usuarios" data-solo-directora class="btn-soft justify-start">
               <svg viewBox="0 0 24 24" class="h-5 w-5 fill-current" aria-hidden="true">
@@ -733,6 +752,424 @@
       </div>
     </div>
   </section>
+
+  <!-- ======================== VISTA: PROGRAMA ACADÉMICO (MATEMÁTICAS / NEUROKIDS) ======================== -->
+  <section id="view-programa" class="view">
+    <div class="mb-4 flex flex-wrap items-end justify-between gap-3">
+      <div>
+        <span id="progBadge" class="badge-puntual mb-1">PROGRAMA MATEMÁTICAS</span>
+        <h1 id="progTitulo" class="text-xl font-extrabold text-slate-900 dark:text-white sm:text-2xl">
+          Programa Matemáticas
+        </h1>
+        <p id="progSub" class="text-sm font-medium text-slate-500 dark:text-slate-400">
+          Primaria y Secundaria · Módulos, vacantes en vivo, matrícula y actas de compromiso.
+        </p>
+      </div>
+      <div class="flex flex-wrap gap-2">
+        <button id="btnTabProgEstudiantes" type="button" class="btn-primary text-xs">Estudiantes y Matrícula</button>
+        <button id="btnTabProgVacantes" type="button" class="btn-soft text-xs">Vacantes, Módulos y Horarios</button>
+      </div>
+    </div>
+
+    <!-- Subvista Vacantes, Módulos y Horarios -->
+    <div id="panelProgVacantes" hidden>
+      <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <p class="text-xs font-semibold text-slate-500 dark:text-slate-400">
+          Control de aforo por módulo, horario y docente. Los alumnos vencidos liberan su cupo automáticamente.
+        </p>
+        <div class="flex flex-wrap gap-2" data-solo-directora>
+          <button id="btnNuevoHorario" type="button" class="btn-soft text-xs">Nuevo horario</button>
+          <button id="btnNuevoModulo" type="button" class="btn-soft text-xs">Nuevo módulo</button>
+          <button id="btnNuevaAsignacion" type="button" class="btn-primary text-xs">Asignar docente a módulo</button>
+        </div>
+      </div>
+
+      <div class="card mb-4 p-4">
+        <div class="grid gap-3 sm:grid-cols-3">
+          <div id="vacFiltroNivelWrap">
+            <label class="label" for="vacFiltroNivel">Nivel</label>
+            <select id="vacFiltroNivel" class="input">
+              <option value="">Todos los niveles</option>
+              <option value="PRIMARIA">Primaria</option>
+              <option value="SECUNDARIA">Secundaria</option>
+            </select>
+          </div>
+          <div>
+            <label class="label" for="vacFiltroDocente">Docente</label>
+            <select id="vacFiltroDocente" class="input">
+              <option value="">Todos los docentes</option>
+            </select>
+          </div>
+          <div class="flex items-end gap-2">
+            <span class="badge-puntual">Verde: &gt;3</span>
+            <span class="badge-tardanza">Ámbar: 1-3</span>
+            <span class="badge bg-rose-100 text-rose-800 dark:bg-rose-900/50 dark:text-rose-300">Rojo: Lleno</span>
+          </div>
+        </div>
+      </div>
+
+      <div id="listaVacantes" class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3"></div>
+      <p id="vacVacio" class="py-8 text-center text-sm text-slate-400">No hay bloques académicos configurados en este programa.</p>
+
+      <div class="mt-6 grid gap-4 lg:grid-cols-2" data-solo-directora>
+        <div class="card p-4">
+          <div class="mb-3 flex items-center justify-between">
+            <p id="modTituloCard" class="card-title">Módulos del programa</p>
+          </div>
+          <div id="listaModulos" class="space-y-2"></div>
+          <p id="modVacio" class="py-4 text-center text-xs text-slate-400">Sin módulos registrados en este programa.</p>
+        </div>
+        <div class="card p-4">
+          <div class="mb-3 flex items-center justify-between">
+            <p class="card-title">Horarios / Turnos (Generales)</p>
+          </div>
+          <div id="listaHorarios" class="space-y-2"></div>
+          <p id="horVacio" class="py-4 text-center text-xs text-slate-400">Sin horarios registrados.</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- Subvista Estudiantes y Matrícula -->
+    <div id="panelProgEstudiantes">
+      <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <p class="text-xs font-semibold text-slate-500 dark:text-slate-400">
+          Matrícula, adelantos/saldos, apoderados, QR (30 días de gracia) y Actas de Compromiso de Recojo.
+        </p>
+        <div class="flex flex-wrap gap-2">
+          <a href="/api/estudiantes/plantilla" download class="btn-soft text-xs">Plantilla (.xlsx)</a>
+          <button id="btnImportarEstudiantes" type="button" class="btn-soft text-xs">Importar Excel</button>
+          <input id="inputImportEstudiantes" type="file" accept=".xlsx" class="hidden" />
+          <button id="btnExportarEstudiantes" type="button" class="btn-dark text-xs">Exportar Excel</button>
+          <button id="btnNuevoEstudiante" type="button" class="btn-primary text-xs">Matricular estudiante</button>
+        </div>
+      </div>
+
+      <div class="mb-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+        <div class="stat">
+          <p id="estStatTotal" class="stat-value">0</p>
+          <p class="stat-label">Matriculados</p>
+        </div>
+        <div class="stat">
+          <p id="estStatVigentes" class="stat-value text-emerald-600 dark:text-emerald-400">0</p>
+          <p class="stat-label">QR Vigente</p>
+        </div>
+        <div class="stat">
+          <p id="estStatGracia" class="stat-value text-amber-600 dark:text-amber-400">0</p>
+          <p class="stat-label">En Gracia (30d)</p>
+        </div>
+        <div class="stat">
+          <p id="estStatCaducados" class="stat-value text-rose-600 dark:text-rose-400">0</p>
+          <p class="stat-label">QR Caducado</p>
+        </div>
+        <div class="stat">
+          <p id="estStatAdelanto" class="stat-value text-base sm:text-xl">S/ 0.00</p>
+          <p class="stat-label">Adelantos</p>
+        </div>
+        <div class="stat">
+          <p id="estStatSaldo" class="stat-value text-base sm:text-xl text-amber-600 dark:text-amber-400">S/ 0.00</p>
+          <p class="stat-label">Saldo por cobrar</p>
+        </div>
+      </div>
+
+      <div class="card mb-4 p-4">
+        <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <div>
+            <label class="label" for="estBuscar">Buscar estudiante</label>
+            <input id="estBuscar" class="input" placeholder="Nombre, matrícula, grado, apoderado..." />
+          </div>
+          <div id="estFiltroNivelWrap">
+            <label class="label" for="estFiltroNivel">Nivel</label>
+            <select id="estFiltroNivel" class="input">
+              <option value="">Todos los niveles</option>
+              <option value="PRIMARIA">Primaria</option>
+              <option value="SECUNDARIA">Secundaria</option>
+            </select>
+          </div>
+          <div>
+            <label class="label" for="estFiltroDocente">Docente asignado</label>
+            <select id="estFiltroDocente" class="input">
+              <option value="">Todos los docentes</option>
+            </select>
+          </div>
+          <div>
+            <label class="label" for="estFiltroVigencia">Estado de vigencia</label>
+            <select id="estFiltroVigencia" class="input">
+              <option value="">Todos los estados</option>
+              <option value="VIGENTE">Vigente</option>
+              <option value="GRACIA">En periodo de gracia (30d)</option>
+              <option value="CADUCADO">QR Caducado / Inactivo</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <div class="card overflow-hidden">
+        <div class="overflow-x-auto">
+          <table class="min-w-full table-zebra">
+            <thead class="border-b border-slate-200 bg-slate-50 dark:border-slate-800 dark:bg-slate-900">
+              <tr>
+                <th class="th">Matrícula / QR</th>
+                <th class="th">Estudiante</th>
+                <th class="th">Apoderado</th>
+                <th class="th">Adelanto / Saldo</th>
+                <th class="th">Módulo / Horario / Docente</th>
+                <th class="th">Periodo</th>
+                <th class="th">Estado QR</th>
+                <th class="th text-right">Acciones</th>
+              </tr>
+            </thead>
+            <tbody id="listaEstudiantes"></tbody>
+          </table>
+        </div>
+        <p id="estVacio" class="py-10 text-center text-sm text-slate-400">No hay estudiantes registrados en este programa.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ======================== VISTA: REPORTES ACADÉMICOS (DIRECCIÓN / ADMIN) ======================== -->
+  <section id="view-reportes-academicos" class="view">
+    <div class="mb-4 flex flex-wrap items-end justify-between gap-3">
+      <div>
+        <h1 class="text-xl font-extrabold text-slate-900 dark:text-white sm:text-2xl">Reportes Académicos</h1>
+        <p class="text-sm font-medium text-slate-500 dark:text-slate-400">
+          Seguimiento consolidado de asistencias estudiantiles, notas y observaciones por docente.
+        </p>
+      </div>
+      <button id="btnExportarRepAcad" type="button" class="btn-dark">Exportar Excel (.xlsx)</button>
+    </div>
+
+    <div class="card mb-4 p-4">
+      <div class="grid gap-3 sm:grid-cols-4">
+        <div>
+          <label class="label" for="repAcadPrograma">Programa</label>
+          <select id="repAcadPrograma" class="input">
+            <option value="">Todos</option>
+            <option value="MATEMATICAS">Matemáticas</option>
+            <option value="NEUROKIDS">Neurokids</option>
+          </select>
+        </div>
+        <div>
+          <label class="label" for="repAcadDesde">Desde</label>
+          <input id="repAcadDesde" type="date" class="input" />
+        </div>
+        <div>
+          <label class="label" for="repAcadHasta">Hasta</label>
+          <input id="repAcadHasta" type="date" class="input" />
+        </div>
+        <div>
+          <label class="label" for="repAcadDocente">Docente</label>
+          <select id="repAcadDocente" class="input">
+            <option value="">Todos los docentes</option>
+          </select>
+        </div>
+      </div>
+    </div>
+
+    <div class="mb-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
+      <div class="stat">
+        <p id="repAcadTotalEst" class="stat-value">0</p>
+        <p class="stat-label">Estudiantes</p>
+      </div>
+      <div class="stat">
+        <p id="repAcadAsist" class="stat-value text-emerald-600 dark:text-emerald-400">0</p>
+        <p class="stat-label">Asistencias periodo</p>
+      </div>
+      <div class="stat">
+        <p id="repAcadEx" class="stat-value">0</p>
+        <p class="stat-label">Exámenes</p>
+      </div>
+      <div class="stat">
+        <p id="repAcadSaldo" class="stat-value text-amber-600 dark:text-amber-400">S/ 0.00</p>
+        <p class="stat-label">Saldo pendiente</p>
+      </div>
+    </div>
+
+    <div class="grid gap-4 lg:grid-cols-2">
+      <div class="card overflow-hidden">
+        <div class="border-b border-slate-200 px-4 py-3 dark:border-slate-800">
+          <p class="card-title">Asistencias recientes de estudiantes</p>
+        </div>
+        <div class="overflow-x-auto">
+          <table class="min-w-full table-zebra">
+            <thead class="border-b border-slate-200 bg-slate-50 dark:border-slate-800 dark:bg-slate-900">
+              <tr>
+                <th class="th">Fecha</th>
+                <th class="th">Estudiante</th>
+                <th class="th">Docente</th>
+                <th class="th">Estado</th>
+              </tr>
+            </thead>
+            <tbody id="repAcadTablaAsist"></tbody>
+          </table>
+        </div>
+        <p id="repAcadAsistVacio" class="py-8 text-center text-sm text-slate-400">Sin asistencias en el periodo.</p>
+      </div>
+
+      <div class="card overflow-hidden">
+        <div class="border-b border-slate-200 px-4 py-3 dark:border-slate-800">
+          <p class="card-title">Observaciones registradas</p>
+        </div>
+        <div id="repAcadListaObs" class="divide-y divide-slate-200 dark:divide-slate-800"></div>
+        <p id="repAcadObsVacio" class="py-8 text-center text-sm text-slate-400">Sin observaciones registradas.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ======================== PORTAL DOCENTE: SELECTOR DE BLOQUE ======================== -->
+  <div id="portalBloqueBar" class="card mb-4 p-3" data-solo-docente hidden>
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <div class="min-w-0 flex-1">
+        <label class="label mb-1" for="portalBloqueSelect">Bloque / Carga Académica activa</label>
+        <select id="portalBloqueSelect" class="input">
+          <option value="">Todos mis alumnos</option>
+        </select>
+      </div>
+      <div id="portalBloqueBadge" class="text-xs font-semibold text-slate-500 dark:text-slate-400"></div>
+    </div>
+  </div>
+
+  <!-- ======================== PORTAL DOCENTE: MIS ALUMNOS ======================== -->
+  <section id="view-portal-alumnos" class="view">
+    <div class="mb-4 flex flex-wrap items-end justify-between gap-3">
+      <div>
+        <h1 id="portalSaludo" class="text-xl font-extrabold text-slate-900 dark:text-white sm:text-2xl">Mis Alumnos</h1>
+        <p id="portalSub" class="text-sm font-medium text-slate-500 dark:text-slate-400">
+          Gestión académica, asistencia diaria y observaciones de tu grupo asignado.
+        </p>
+      </div>
+      <div class="flex flex-wrap gap-2">
+        <button type="button" data-nav="portal-escanear" class="btn-primary text-xs">Escanear QR</button>
+        <button id="btnPortalExportar" type="button" class="btn-dark text-xs">Exportar grupo (.xlsx)</button>
+      </div>
+    </div>
+
+    <div class="mb-4 grid grid-cols-2 gap-3 sm:grid-cols-5">
+      <div class="stat">
+        <p id="pStatTotal" class="stat-value">0</p>
+        <p class="stat-label">Mis alumnos</p>
+      </div>
+      <div class="stat">
+        <p id="pStatVigentes" class="stat-value text-emerald-600 dark:text-emerald-400">0</p>
+        <p class="stat-label">Vigentes</p>
+      </div>
+      <div class="stat">
+        <p id="pStatGracia" class="stat-value text-amber-600 dark:text-amber-400">0</p>
+        <p class="stat-label">En gracia</p>
+      </div>
+      <div class="stat">
+        <p id="pStatAsistHoy" class="stat-value">0</p>
+        <p class="stat-label">Asistencias hoy</p>
+      </div>
+      <div class="stat">
+        <p id="pStatExamenes" class="stat-value">0</p>
+        <p class="stat-label">Exámenes</p>
+      </div>
+    </div>
+
+    <div class="card mb-4 p-4">
+      <input id="portalBuscarAlumno" class="input" placeholder="Buscar alumno por nombre, matrícula, grado o código QR..." />
+    </div>
+
+    <div id="neurokidsListaCard" class="card mb-4 overflow-hidden" hidden>
+      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-3 dark:border-slate-800">
+        <div>
+          <p class="card-title">Llamar Lista rápida · Neurokids</p>
+          <p class="text-xs text-slate-500 dark:text-slate-400">
+            Marca Presente, Tardanza o Falta con un toque (con confirmación) o usa el escáner QR.
+          </p>
+        </div>
+        <button type="button" data-nav="portal-escanear" class="btn-soft !py-1.5 text-xs">Escanear QR</button>
+      </div>
+      <div id="neurokidsListaBody" class="divide-y divide-slate-200 dark:divide-slate-800"></div>
+    </div>
+
+    <div id="portalListaAlumnos" class="grid gap-3 sm:grid-cols-2 xl:grid-cols-3"></div>
+    <p id="portalAlumnosVacio" class="py-10 text-center text-sm text-slate-400">No tienes alumnos asignados por el momento.</p>
+  </section>
+
+  <!-- ======================== PORTAL DOCENTE: ESCÁNER QR ALUMNOS ======================== -->
+  <section id="view-portal-escanear" class="view">
+    <div class="mb-4 flex flex-wrap items-center justify-between gap-2">
+      <div>
+        <h1 class="text-xl font-extrabold text-slate-900 dark:text-white sm:text-2xl">Escáner QR de Alumnos</h1>
+        <p id="portalScanInfo" class="text-sm font-medium text-slate-500 dark:text-slate-400">
+          Cargando alumnos asignados en memoria...
+        </p>
+      </div>
+      <div class="flex items-center gap-2">
+        <span id="portalScanContador" class="badge-neutral">0 registros</span>
+        <span id="portalScanEstado" class="badge-neutral">Detenido</span>
+      </div>
+    </div>
+
+    <div class="mb-4 flex flex-wrap items-center gap-2">
+      <span class="text-xs font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">Modo de registro:</span>
+      <button type="button" id="modoPresente" class="btn-primary !py-2 text-xs">Presente</button>
+      <button type="button" id="modoTardanza" class="btn-soft !py-2 text-xs">Tardanza</button>
+    </div>
+
+    <div class="grid gap-4 lg:grid-cols-5">
+      <div class="lg:col-span-3">
+        <div class="scan-frame scan-corners relative aspect-square w-full">
+          <div id="portalScanViewport" class="h-full w-full"></div>
+          <div id="portalScanPlaceholder" class="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-slate-900 text-center text-slate-300">
+            <svg viewBox="0 0 24 24" class="h-14 w-14 fill-current opacity-60" aria-hidden="true">
+              <path d="M4 4h6v2H6v4H4V4Zm10 0h6v6h-2V6h-4V4ZM4 14h2v4h4v2H4v-6Zm16 0v6h-6v-2h4v-4h2ZM8 8h4v4H8V8Zm8 0v4h-4V8h4Zm-8 8v-4h4v4H8Z" />
+            </svg>
+            <p class="px-6 text-sm font-medium">Activa la cámara para escanear la credencial QR de tus alumnos.</p>
+          </div>
+          <div id="portalScanResultado" class="pointer-events-none absolute inset-x-3 bottom-3 z-20 hidden"></div>
+        </div>
+
+        <div class="mt-3 flex flex-wrap gap-2">
+          <button id="portalScanStart" type="button" class="btn-primary flex-1">Activar cámara</button>
+          <button id="portalScanStop" type="button" class="btn-soft flex-1" disabled>Detener</button>
+        </div>
+
+        <div class="card mt-3 p-3">
+          <label class="label" for="portalScanManual">Ingreso manual (código EST-XXXXXXXX)</label>
+          <div class="flex gap-2">
+            <input id="portalScanManual" class="input font-mono uppercase" placeholder="EST-XXXXXXXX" autocomplete="off" />
+            <button id="btnPortalManual" type="button" class="btn-dark shrink-0">Registrar</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="lg:col-span-2">
+        <div class="card p-4">
+          <div class="mb-2 flex items-center justify-between">
+            <p class="card-title">Escaneos de hoy</p>
+            <button id="btnPortalLimpiarRecientes" type="button" class="text-xs font-semibold text-slate-400 hover:text-slate-600 dark:hover:text-slate-200">
+              Limpiar
+            </button>
+          </div>
+          <div id="portalScanRecientes" class="space-y-2"></div>
+          <p id="portalScanRecientesVacio" class="py-6 text-center text-sm text-slate-400">
+            Aún no hay escaneos en esta sesión.
+          </p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ======================== PORTAL DOCENTE: EXÁMENES Y NOTAS ======================== -->
+  <section id="view-portal-examenes" class="view">
+    <div class="mb-4 flex flex-wrap items-end justify-between gap-3">
+      <div>
+        <h1 class="text-xl font-extrabold text-slate-900 dark:text-white sm:text-2xl">Exámenes y Calificaciones</h1>
+        <p class="text-sm font-medium text-slate-500 dark:text-slate-400">
+          Publica evaluaciones (enlace Drive/OneDrive o archivo ligero) y registra las notas de tu grupo.
+        </p>
+      </div>
+      <div class="flex flex-wrap gap-2">
+        <button id="btnPortalExportarNotas" type="button" class="btn-dark text-xs">Exportar notas (.xlsx)</button>
+        <button id="btnNuevoExamen" type="button" class="btn-primary text-xs">Nuevo examen</button>
+      </div>
+    </div>
+
+    <div id="portalListaExamenes" class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3"></div>
+    <p id="portalExamenesVacio" class="py-10 text-center text-sm text-slate-400">Aún no has creado exámenes para tu grupo.</p>
+  </section>
 </main>
 
 <!-- ============================ PIE ============================ -->
@@ -781,6 +1218,20 @@
         <label class="label" for="docTarifa">Tarifa por hora (S/)</label>
         <input id="docTarifa" type="number" class="input" min="0" max="100000" step="0.01" value="0" placeholder="Ej. 12.00" />
         <p class="mt-1 text-xs text-slate-400">Se usa para calcular el descuento por tardanza en el apartado Pagos.</p>
+      </div>
+      <div class="rounded-xl border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950/60">
+        <p class="mb-2 text-xs font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">Acceso al Portal Docente (opcional)</p>
+        <div class="grid gap-3 sm:grid-cols-2">
+          <div>
+            <label class="label" for="docEmail">Correo electrónico</label>
+            <input id="docEmail" type="email" class="input" placeholder="docente@academia.pe" />
+          </div>
+          <div>
+            <label class="label" for="docPassword">Contraseña</label>
+            <input id="docPassword" type="password" class="input" minlength="6" placeholder="Mín. 6 caracteres" />
+          </div>
+        </div>
+        <p class="mt-1 text-[11px] text-slate-400">Al editar, deja la contraseña vacía si no deseas cambiarla.</p>
       </div>
       <div>
         <label class="label" for="docFoto">Foto (JPG/PNG, máx. 5 MB)</label>
@@ -907,6 +1358,408 @@
     <div class="mt-4 flex gap-2">
       <button type="button" id="btnCancelarEvento" class="btn-soft flex-1" data-cerrar="modalSelectorEvento">Cancelar</button>
       <button type="button" id="btnConfirmarEvento" class="btn-primary flex-1" disabled>Confirmar</button>
+    </div>
+  </div>
+</div>
+
+<!-- ==================== MODAL ESTUDIANTE ==================== -->
+<div id="modalEstudiante" class="fixed inset-0 z-[75] hidden items-center justify-center bg-slate-900/60 p-3 backdrop-blur-sm">
+  <div class="card max-h-[92vh] w-full max-w-2xl animate-pop overflow-y-auto p-5">
+    <div class="mb-4 flex items-center justify-between">
+      <h2 id="modalEstudianteTitulo" class="text-lg font-bold text-slate-900 dark:text-white">Matricular estudiante</h2>
+      <button type="button" class="btn-soft h-9 w-9 !px-0" data-cerrar="modalEstudiante">✕</button>
+    </div>
+    <form id="formEstudiante" class="space-y-3">
+      <input type="hidden" id="estId" />
+      <div class="grid gap-3 sm:grid-cols-2">
+        <div>
+          <label class="label" for="estPrograma">Programa académico</label>
+          <select id="estPrograma" class="input font-semibold" required>
+            <option value="MATEMATICAS">Matemáticas (Primaria y Secundaria)</option>
+            <option value="NEUROKIDS">Neurokids (Exclusivo Primaria)</option>
+          </select>
+        </div>
+        <div>
+          <label class="label" for="estMatricula">N° Matrícula</label>
+          <input id="estMatricula" class="input font-mono uppercase" maxlength="32" placeholder="Auto si vacío" />
+        </div>
+      </div>
+      <div class="grid gap-3 sm:grid-cols-3">
+        <div>
+          <label class="label" for="estNivel">Nivel</label>
+          <select id="estNivel" class="input" required>
+            <option value="PRIMARIA">Primaria</option>
+            <option value="SECUNDARIA">Secundaria</option>
+          </select>
+        </div>
+        <div>
+          <label class="label" for="estGrado">Grado</label>
+          <select id="estGrado" class="input" required></select>
+        </div>
+        <div>
+          <label class="label" for="estEdad">Edad</label>
+          <input id="estEdad" type="number" class="input" min="1" max="99" placeholder="Ej. 11" />
+        </div>
+      </div>
+      <div class="grid gap-3 sm:grid-cols-2">
+        <div>
+          <label class="label" for="estNombres">Nombres</label>
+          <input id="estNombres" class="input" required minlength="2" maxlength="120" />
+        </div>
+        <div>
+          <label class="label" for="estApellidos">Apellidos</label>
+          <input id="estApellidos" class="input" required minlength="2" maxlength="120" />
+        </div>
+      </div>
+      <div>
+        <label class="label" for="estAsignacion">Módulo, Horario y Docente (Vacantes en vivo)</label>
+        <select id="estAsignacion" class="input" required>
+          <option value="">Selecciona un módulo y horario...</option>
+        </select>
+        <p id="estVacanteAviso" class="mt-1 hidden text-xs font-semibold text-rose-600 dark:text-rose-400"></p>
+      </div>
+      <div class="grid gap-3 sm:grid-cols-2">
+        <div>
+          <label class="label" for="estAdelanto">Adelanto (S/)</label>
+          <input id="estAdelanto" type="number" class="input" min="0" step="0.01" value="0.00" required />
+        </div>
+        <div>
+          <label class="label" for="estSaldo">Saldo pendiente (S/)</label>
+          <input id="estSaldo" type="number" class="input" min="0" step="0.01" value="0.00" required />
+        </div>
+      </div>
+      <div class="grid gap-3 sm:grid-cols-2">
+        <div>
+          <label class="label" for="estApoderado">Nombre del apoderado</label>
+          <input id="estApoderado" class="input" maxlength="160" placeholder="Nombre completo" />
+        </div>
+        <div>
+          <label class="label" for="estApoderadoTel">Teléfono del apoderado</label>
+          <input id="estApoderadoTel" class="input" maxlength="40" placeholder="Ej. 987654321" />
+        </div>
+      </div>
+      <div class="grid gap-3 sm:grid-cols-2">
+        <div>
+          <label class="label" for="estFechaInicio">Fecha comienzo</label>
+          <input id="estFechaInicio" type="date" class="input" required />
+        </div>
+        <div>
+          <label class="label" for="estFechaFin">Fecha finalización</label>
+          <input id="estFechaFin" type="date" class="input" required />
+        </div>
+      </div>
+      <div class="rounded-xl border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950/60">
+        <label class="flex cursor-pointer items-center gap-2 text-sm font-semibold text-slate-700 dark:text-slate-200">
+          <input id="estGeneraActa" type="checkbox" class="h-4 w-4 rounded border-slate-300 text-emerald-600" />
+          Generar Acta de Compromiso de Recojo (tolerancia 15 min)
+        </label>
+        <p id="estActaHint" class="mt-1 text-xs text-slate-500 dark:text-slate-400">
+          Se marca automáticamente en horarios de cierre (12:15 p. m. / 04:00 p. m.) o si el apoderado la requiere.
+        </p>
+      </div>
+      <div class="flex gap-2 pt-2">
+        <button type="button" class="btn-soft flex-1" data-cerrar="modalEstudiante">Cancelar</button>
+        <button id="btnGuardarEstudiante" type="submit" class="btn-primary flex-1">Guardar matrícula</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- ==================== MODAL CREDENCIAL ESTUDIANTE ==================== -->
+<div id="modalCredencialEstudiante" class="fixed inset-0 z-[80] hidden items-center justify-center bg-slate-900/60 p-3 backdrop-blur-sm">
+  <div class="card max-h-[92vh] w-full max-w-md animate-pop overflow-y-auto p-5">
+    <div class="mb-3 flex items-center justify-between">
+      <h2 id="credEstNombre" class="text-base font-bold text-slate-900 dark:text-white">Credencial Estudiantil</h2>
+      <button type="button" class="btn-soft h-9 w-9 !px-0" data-cerrar="modalCredencialEstudiante">✕</button>
+    </div>
+    <img id="credEstImg" alt="Credencial del estudiante" class="mx-auto block max-h-[60vh] w-auto max-w-full rounded-xl border border-slate-200 dark:border-slate-800" />
+    <div class="mt-3 grid gap-2">
+      <a id="credEstDescargar" href="#" download class="btn-dark w-full">Descargar PNG</a>
+      <p class="text-center text-xs text-slate-400">
+        El QR contiene únicamente el identificador privado del estudiante (sin montos ni teléfonos).
+      </p>
+    </div>
+  </div>
+</div>
+
+<!-- ==================== MODAL EXAMEN ==================== -->
+<div id="modalExamen" class="fixed inset-0 z-[75] hidden items-center justify-center bg-slate-900/60 p-3 backdrop-blur-sm">
+  <div class="card w-full max-w-lg animate-pop p-5">
+    <div class="mb-4 flex items-center justify-between">
+      <h2 id="modalExamenTitulo" class="text-lg font-bold text-slate-900 dark:text-white">Nuevo examen</h2>
+      <button type="button" class="btn-soft h-9 w-9 !px-0" data-cerrar="modalExamen">✕</button>
+    </div>
+    <form id="formExamen" class="space-y-3">
+      <input type="hidden" id="exId" />
+      <div>
+        <label class="label" for="exTitulo">Título de la evaluación</label>
+        <input id="exTitulo" class="input" required minlength="2" maxlength="160" placeholder="Ej. Práctica Calificada 01" />
+      </div>
+      <div>
+        <label class="label" for="exFecha">Fecha de evaluación</label>
+        <input id="exFecha" type="date" class="input" required />
+      </div>
+      <div>
+        <label class="label" for="exDescripcion">Descripción / Temas</label>
+        <textarea id="exDescripcion" rows="2" class="input" maxlength="1000" placeholder="Temas evaluados o indicaciones..."></textarea>
+      </div>
+      <div>
+        <label class="label" for="exUrl">Enlace externo (Google Drive / OneDrive)</label>
+        <input id="exUrl" class="input" maxlength="500" placeholder="https://drive.google.com/..." />
+      </div>
+      <div>
+        <label class="label" for="exArchivo">O subir archivo ligero (PDF / Word / Imagen, máx. 5 MB)</label>
+        <input id="exArchivo" type="file" accept=".pdf,.doc,.docx,.png,.jpg,.jpeg,.webp" class="input file:mr-3 file:rounded-lg file:border-0 file:bg-slate-900 file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-white" />
+      </div>
+      <div class="flex gap-2 pt-2">
+        <button type="button" class="btn-soft flex-1" data-cerrar="modalExamen">Cancelar</button>
+        <button type="submit" class="btn-primary flex-1">Guardar examen</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- ==================== MODAL CALIFICACIONES EXAMEN ==================== -->
+<div id="modalNotasExamen" class="fixed inset-0 z-[75] hidden items-center justify-center bg-slate-900/60 p-3 backdrop-blur-sm">
+  <div class="card max-h-[92vh] w-full max-w-2xl animate-pop overflow-y-auto p-5">
+    <div class="mb-3 flex items-center justify-between">
+      <div>
+        <h2 id="notasExTitulo" class="text-lg font-bold text-slate-900 dark:text-white">Calificaciones</h2>
+        <p id="notasExSub" class="text-xs text-slate-500 dark:text-slate-400"></p>
+      </div>
+      <button type="button" class="btn-soft h-9 w-9 !px-0" data-cerrar="modalNotasExamen">✕</button>
+    </div>
+    <form id="formNotasExamen">
+      <input type="hidden" id="notasExId" />
+      <div class="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800">
+        <table class="min-w-full table-zebra">
+          <thead class="border-b border-slate-200 bg-slate-50 dark:border-slate-800 dark:bg-slate-900">
+            <tr>
+              <th class="th">Matrícula</th>
+              <th class="th">Estudiante</th>
+              <th class="th">Grado</th>
+              <th class="th w-28 text-right">Nota (0-20 / 0-100)</th>
+            </tr>
+          </thead>
+          <tbody id="notasTablaBody"></tbody>
+        </table>
+      </div>
+      <div class="mt-4 flex gap-2">
+        <button type="button" class="btn-soft flex-1" data-cerrar="modalNotasExamen">Cerrar</button>
+        <button type="submit" class="btn-primary flex-1">Guardar notas</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- ==================== MODAL DETALLE Y OBSERVACIONES ALUMNO ==================== -->
+<div id="modalAlumnoDetalle" class="fixed inset-0 z-[75] hidden items-center justify-center bg-slate-900/60 p-3 backdrop-blur-sm">
+  <div class="card max-h-[92vh] w-full max-w-2xl animate-pop overflow-y-auto p-5">
+    <div class="mb-3 flex items-center justify-between">
+      <div>
+        <h2 id="detAlumnoNombre" class="text-lg font-bold text-slate-900 dark:text-white">Ficha del alumno</h2>
+        <p id="detAlumnoMeta" class="text-xs font-medium text-slate-500 dark:text-slate-400"></p>
+      </div>
+      <button type="button" class="btn-soft h-9 w-9 !px-0" data-cerrar="modalAlumnoDetalle">✕</button>
+    </div>
+
+    <div class="mb-4 rounded-xl border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950/60">
+      <p class="card-title mb-2">Nueva observación pedagógica o de conducta</p>
+      <form id="formObservacion" class="space-y-2">
+        <input type="hidden" id="obsEstudianteId" />
+        <div class="grid gap-2 sm:grid-cols-3">
+          <div>
+            <label class="label" for="obsFecha">Fecha</label>
+            <input id="obsFecha" type="date" class="input" required />
+          </div>
+          <div class="sm:col-span-2">
+            <label class="label" for="obsComentario">Comentario</label>
+            <input id="obsComentario" class="input" required minlength="2" maxlength="2000" placeholder="Detalle del desempeño o conducta..." />
+          </div>
+        </div>
+        <div class="flex justify-end">
+          <button type="submit" class="btn-primary !py-2 text-xs">Agregar observación</button>
+        </div>
+      </form>
+    </div>
+
+    <div class="grid gap-4 sm:grid-cols-2">
+      <div>
+        <p class="card-title mb-2">Notas recientes</p>
+        <div id="detAlumnoNotas" class="space-y-2"></div>
+      </div>
+      <div>
+        <p class="card-title mb-2">Asistencias recientes</p>
+        <div id="detAlumnoAsistencias" class="space-y-2"></div>
+      </div>
+    </div>
+
+    <div class="mt-4">
+      <p class="card-title mb-2">Historial de observaciones</p>
+      <div id="detAlumnoObservaciones" class="space-y-2"></div>
+    </div>
+  </div>
+</div>
+
+<!-- ==================== MODAL HORARIO ==================== -->
+<div id="modalHorario" class="fixed inset-0 z-[75] hidden items-center justify-center bg-slate-900/60 p-3 backdrop-blur-sm">
+  <div class="card w-full max-w-md animate-pop p-5">
+    <div class="mb-4 flex items-center justify-between">
+      <h2 id="modalHorarioTitulo" class="text-lg font-bold text-slate-900 dark:text-white">Nuevo horario</h2>
+      <button type="button" class="btn-soft h-9 w-9 !px-0" data-cerrar="modalHorario">✕</button>
+    </div>
+    <form id="formHorario" class="space-y-3">
+      <input type="hidden" id="horId" />
+      <div>
+        <label class="label" for="horNombre">Nombre del turno</label>
+        <input id="horNombre" class="input" required minlength="2" maxlength="80" placeholder="Ej. Turno Especial" />
+      </div>
+      <div class="grid gap-3 sm:grid-cols-2">
+        <div>
+          <label class="label" for="horInicio">Hora inicio</label>
+          <input id="horInicio" type="time" class="input" required />
+        </div>
+        <div>
+          <label class="label" for="horFin">Hora fin</label>
+          <input id="horFin" type="time" class="input" required />
+        </div>
+      </div>
+      <label class="flex items-center gap-2 text-sm font-medium text-slate-600 dark:text-slate-300">
+        <input id="horActivo" type="checkbox" class="h-4 w-4 rounded border-slate-300 text-emerald-600" checked />
+        Horario activo
+      </label>
+      <label class="flex items-center gap-2 text-sm font-medium text-slate-700 dark:text-slate-200">
+        <input id="horRequiereActa" type="checkbox" class="h-4 w-4 rounded border-slate-300 text-emerald-600" />
+        Requiere Acta de Compromiso de Recojo (15 min al cierre)
+      </label>
+      <div class="flex gap-2 pt-2">
+        <button type="button" class="btn-soft flex-1" data-cerrar="modalHorario">Cancelar</button>
+        <button type="submit" class="btn-primary flex-1">Guardar</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- ==================== MODAL MÓDULO ==================== -->
+<div id="modalModulo" class="fixed inset-0 z-[75] hidden items-center justify-center bg-slate-900/60 p-3 backdrop-blur-sm">
+  <div class="card w-full max-w-md animate-pop p-5">
+    <div class="mb-4 flex items-center justify-between">
+      <h2 id="modalModuloTitulo" class="text-lg font-bold text-slate-900 dark:text-white">Nuevo módulo</h2>
+      <button type="button" class="btn-soft h-9 w-9 !px-0" data-cerrar="modalModulo">✕</button>
+    </div>
+    <form id="formModulo" class="space-y-3">
+      <input type="hidden" id="modId" />
+      <div>
+        <label class="label" for="modPrograma">Programa</label>
+        <select id="modPrograma" class="input font-semibold" required>
+          <option value="MATEMATICAS">Matemáticas</option>
+          <option value="NEUROKIDS">Neurokids (Exclusivo Primaria)</option>
+        </select>
+      </div>
+      <div class="grid gap-3 sm:grid-cols-2">
+        <div>
+          <label class="label" for="modNombre">Nombre</label>
+          <input id="modNombre" class="input" required minlength="2" maxlength="100" placeholder="Ej. Módulo 5" />
+        </div>
+        <div>
+          <label class="label" for="modNivel">Nivel</label>
+          <select id="modNivel" class="input" required>
+            <option value="PRIMARIA">Primaria</option>
+            <option value="SECUNDARIA">Secundaria</option>
+          </select>
+        </div>
+      </div>
+      <div>
+        <label class="label" for="modDesc">Descripción (opcional)</label>
+        <input id="modDesc" class="input" maxlength="255" placeholder="Ej. Matemática y Razonamiento" />
+      </div>
+      <label class="flex items-center gap-2 text-sm font-medium text-slate-600 dark:text-slate-300">
+        <input id="modActivo" type="checkbox" class="h-4 w-4 rounded border-slate-300 text-emerald-600" checked />
+        Módulo activo
+      </label>
+      <div class="flex gap-2 pt-2">
+        <button type="button" class="btn-soft flex-1" data-cerrar="modalModulo">Cancelar</button>
+        <button type="submit" class="btn-primary flex-1">Guardar</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- ==================== MODAL ASIGNACIÓN DOCENTE ==================== -->
+<div id="modalAsignacion" class="fixed inset-0 z-[75] hidden items-center justify-center bg-slate-900/60 p-3 backdrop-blur-sm">
+  <div class="card w-full max-w-lg animate-pop p-5">
+    <div class="mb-4 flex items-center justify-between">
+      <h2 id="modalAsigTitulo" class="text-lg font-bold text-slate-900 dark:text-white">Asignar docente a módulo y horario</h2>
+      <button type="button" class="btn-soft h-9 w-9 !px-0" data-cerrar="modalAsignacion">✕</button>
+    </div>
+    <form id="formAsignacion" class="space-y-3">
+      <input type="hidden" id="asigId" />
+      <div>
+        <label class="label" for="asigDocente">Docente</label>
+        <select id="asigDocente" class="input" required></select>
+      </div>
+      <div>
+        <label class="label" for="asigModulo">Módulo</label>
+        <select id="asigModulo" class="input" required></select>
+      </div>
+      <div class="grid gap-3 sm:grid-cols-2">
+        <div>
+          <label class="label" for="asigHorario">Horario</label>
+          <select id="asigHorario" class="input" required></select>
+        </div>
+        <div>
+          <label class="label" for="asigCapacidad">Capacidad máxima (vacantes)</label>
+          <input id="asigCapacidad" type="number" class="input" min="1" max="200" value="20" required />
+        </div>
+      </div>
+      <label class="flex items-center gap-2 text-sm font-medium text-slate-600 dark:text-slate-300">
+        <input id="asigActivo" type="checkbox" class="h-4 w-4 rounded border-slate-300 text-emerald-600" checked />
+        Asignación activa
+      </label>
+      <div class="flex gap-2 pt-2">
+        <button type="button" class="btn-soft flex-1" data-cerrar="modalAsignacion">Cancelar</button>
+        <button type="submit" class="btn-primary flex-1">Guardar asignación</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- ==================== MODAL CONFIRMAR ASISTENCIA ESTUDIANTE ==================== -->
+<div id="modalConfirmarAsistenciaEst" class="fixed inset-0 z-[85] hidden items-center justify-center bg-slate-900/70 p-3 backdrop-blur-sm">
+  <div class="card w-full max-w-md animate-pop p-5">
+    <div class="mb-3 flex items-center justify-between">
+      <h2 class="text-lg font-bold text-slate-900 dark:text-white">Confirmar identidad del estudiante</h2>
+      <button type="button" class="btn-soft h-9 w-9 !px-0" data-cerrar="modalConfirmarAsistenciaEst">✕</button>
+    </div>
+
+    <div id="confEstCard" class="rounded-2xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-800 dark:bg-slate-950/60">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <span id="confEstCodigo" class="font-mono text-xs font-bold text-slate-500 dark:text-slate-400"></span>
+        <span id="confEstVigencia"></span>
+      </div>
+      <p id="confEstNombre" class="mt-2 text-xl font-extrabold text-slate-900 dark:text-white"></p>
+      <p id="confEstGrado" class="text-sm font-semibold text-slate-600 dark:text-slate-300"></p>
+      <p id="confEstBloque" class="mt-1 text-xs font-semibold text-emerald-600 dark:text-emerald-400"></p>
+      <p id="confEstFechas" class="mt-1 text-xs text-slate-500 dark:text-slate-400"></p>
+      <p id="confEstAvisoGracia" class="mt-2 hidden rounded-xl bg-amber-100 px-3 py-2 text-xs font-semibold text-amber-800 dark:bg-amber-950/70 dark:text-amber-200"></p>
+    </div>
+
+    <div class="mt-3">
+      <label class="label" for="confEstEstado">Estado a registrar</label>
+      <select id="confEstEstado" class="input">
+        <option value="PRESENTE">PRESENTE</option>
+        <option value="TARDANZA">TARDANZA</option>
+        <option value="FALTA">FALTA</option>
+      </select>
+    </div>
+
+    <p class="mt-3 text-xs font-medium text-slate-500 dark:text-slate-400">
+      Verifica que el estudiante presente corresponda a los datos mostrados antes de confirmar.
+    </p>
+
+    <div class="mt-4 flex gap-2">
+      <button type="button" id="btnCancelarAsistEst" class="btn-soft flex-1" data-cerrar="modalConfirmarAsistenciaEst">Cancelar</button>
+      <button type="button" id="btnConfirmarAsistEst" class="btn-primary flex-1">Confirmar asistencia</button>
     </div>
   </div>
 </div>

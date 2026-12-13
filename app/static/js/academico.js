@@ -1,0 +1,1999 @@
+/* =========================================================================
+ *  Módulo Académico y Estudiantil · PWA
+ *  - Dirección/Admin: niveles/grados en cascada, horarios, módulos, carga
+ *    académica, vacantes en vivo, matrícula, saldos, vigencia 30d, Excel.
+ *  - Portal Docente: selector de bloque/horario, mis alumnos, escáner QR
+ *    optimista (<150 ms), exámenes, calificaciones y observaciones.
+ * ========================================================================= */
+'use strict';
+
+(function () {
+  const GRADOS_POR_NIVEL = {
+    PRIMARIA: [
+      '1° Primaria',
+      '2° Primaria',
+      '3° Primaria',
+      '4° Primaria',
+      '5° Primaria',
+      '6° Primaria',
+    ],
+    SECUNDARIA: [
+      '1° Secundaria',
+      '2° Secundaria',
+      '3° Secundaria',
+      '4° Secundaria',
+      '5° Secundaria',
+    ],
+  };
+
+  const acadState = {
+    programaActivo: 'MATEMATICAS',
+    subtabPrograma: 'estudiantes',
+    estudiantes: [],
+    docentesSelect: [],
+    horarios: [],
+    modulos: [],
+    asignaciones: [],
+    portalBloques: [],
+    portalBloqueId: '',
+    portalAlumnos: [],
+    scannerAlumnos: [],
+    escaneadosHoy: new Map(),
+    escaneosSesion: [],
+    examenes: [],
+    modoEscaneo: 'PRESENTE',
+    escaneando: false,
+  };
+
+  const nombrePrograma = (p) =>
+    String(p || '').toUpperCase() === 'NEUROKIDS' ? 'Neurokids' : 'Matemáticas';
+
+  function aplicarProgramaUI() {
+    const esNeuro = acadState.programaActivo === 'NEUROKIDS';
+    const badge = $('#progBadge');
+    if (badge) {
+      badge.textContent = esNeuro ? 'PROGRAMA NEUROKIDS' : 'PROGRAMA MATEMÁTICAS';
+      badge.className = esNeuro
+        ? 'badge mb-1 bg-sky-100 text-sky-800 dark:bg-sky-900/50 dark:text-sky-300'
+        : 'badge-puntual mb-1';
+    }
+    if ($('#progTitulo')) {
+      $('#progTitulo').textContent = esNeuro ? 'Programa Neurokids' : 'Programa Matemáticas';
+    }
+    if ($('#progSub')) {
+      $('#progSub').textContent = esNeuro
+        ? 'Exclusivo Primaria (1° a 6° Primaria) · Módulos Neurokids, vacantes en vivo, matrícula y actas.'
+        : 'Primaria y Secundaria · Módulos, vacantes en vivo, matrícula y actas de compromiso.';
+    }
+    if ($('#estFiltroNivelWrap')) {
+      $('#estFiltroNivelWrap').hidden = esNeuro;
+      if (esNeuro && $('#estFiltroNivel')) $('#estFiltroNivel').value = '';
+    }
+    if ($('#vacFiltroNivelWrap')) {
+      $('#vacFiltroNivelWrap').hidden = esNeuro;
+      if (esNeuro && $('#vacFiltroNivel')) $('#vacFiltroNivel').value = '';
+    }
+    if ($('#modTituloCard')) {
+      $('#modTituloCard').textContent = esNeuro
+        ? 'Módulos de Neurokids (Primaria)'
+        : 'Módulos de Matemáticas (Primaria y Secundaria)';
+    }
+
+    const verVac = acadState.subtabPrograma === 'vacantes';
+    if ($('#panelProgEstudiantes')) $('#panelProgEstudiantes').hidden = verVac;
+    if ($('#panelProgVacantes')) $('#panelProgVacantes').hidden = !verVac;
+    if ($('#btnTabProgEstudiantes')) {
+      $('#btnTabProgEstudiantes').className = verVac ? 'btn-soft text-xs' : 'btn-primary text-xs';
+    }
+    if ($('#btnTabProgVacantes')) {
+      $('#btnTabProgVacantes').className = verVac ? 'btn-primary text-xs' : 'btn-soft text-xs';
+    }
+  }
+
+  async function cambiarSubtabPrograma(subtab) {
+    acadState.subtabPrograma = subtab === 'vacantes' ? 'vacantes' : 'estudiantes';
+    aplicarProgramaUI();
+    if (acadState.subtabPrograma === 'vacantes') await cargarVacantes();
+    else await cargarEstudiantes();
+  }
+
+  function abrirActaEstudiante(id) {
+    const qToken = encodeURIComponent(TOKEN || '');
+    window.open(`/api/estudiantes/${id}/acta-compromiso?access_token=${qToken}`, '_blank', 'noopener');
+  }
+
+  function badgeVigenciaHTML(item) {
+    if (item.estado_vigencia === 'CADUCADO' || !item.permite_escaneo) {
+      return '<span class="badge bg-rose-100 text-rose-800 dark:bg-rose-900/50 dark:text-rose-300">QR Caducado</span>';
+    }
+    if (item.estado_vigencia === 'GRACIA') {
+      const dias = item.dias_gracia_restantes ?? 0;
+      return `<span class="badge-tardanza">En gracia (${dias}d)</span>`;
+    }
+    return '<span class="badge-puntual">Vigente</span>';
+  }
+
+  function badgeAsistenciaEstHTML(estado) {
+    if (!estado) return '<span class="badge-neutral">Sin registro</span>';
+    if (estado === 'PRESENTE') return '<span class="badge-puntual">PRESENTE</span>';
+    if (estado === 'TARDANZA') return '<span class="badge-tardanza">TARDANZA</span>';
+    return '<span class="badge bg-rose-100 text-rose-800 dark:bg-rose-900/50 dark:text-rose-300">FALTA</span>';
+  }
+
+  function extraerTokenEstudiante(texto) {
+    const txt = String(texto || '').trim().toUpperCase();
+    const m = txt.match(/TOKEN=([A-Z0-9-]+)/);
+    if (m) return m[1];
+    const est = txt.match(/(EST-[A-Z0-9]+)/);
+    if (est) return est[1];
+    return txt;
+  }
+
+  async function descargarBlob(url, filename, mensajeOk) {
+    const blob = await api(url, { blob: true });
+    const objUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = objUrl;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(objUrl), 4000);
+    if (mensajeOk) toast(mensajeOk, 'ok');
+  }
+
+  function abrirCredencialEstudiante(id, nombre, qrToken) {
+    const qToken = encodeURIComponent(TOKEN || '');
+    const src = `/api/estudiantes/${id}/credencial?t=${Date.now()}&access_token=${qToken}`;
+    const dl = `/api/estudiantes/${id}/credencial?access_token=${qToken}`;
+    $('#credEstNombre').textContent = nombre || 'Credencial Estudiantil';
+    $('#credEstImg').src = src;
+    $('#credEstDescargar').href = dl;
+    $('#credEstDescargar').setAttribute('download', `credencial_${qrToken || id}.png`);
+    abrirModal('modalCredencialEstudiante');
+  }
+
+  function poblarGradosCascada(nivel, gradoActual = '') {
+    const sel = $('#estGrado');
+    if (!sel) return;
+    const lista = GRADOS_POR_NIVEL[nivel] || GRADOS_POR_NIVEL.PRIMARIA;
+    sel.innerHTML = lista.map((g) => `<option value="${esc(g)}">${esc(g)}</option>`).join('');
+    if (gradoActual && lista.includes(gradoActual)) {
+      sel.value = gradoActual;
+    } else {
+      sel.value = lista[0];
+    }
+  }
+
+  async function llenarSelectDocentesEstudiantes() {
+    try {
+      const docentes = await api('/api/docentes');
+      acadState.docentesSelect = docentes;
+      const opciones = docentes
+        .map((d) => `<option value="${d.id}">${esc(d.nombre_completo)}</option>`)
+        .join('');
+
+      ['#estFiltroDocente', '#repAcadDocente', '#vacFiltroDocente'].forEach((idSel) => {
+        const el = $(idSel);
+        if (!el) return;
+        const val = el.value;
+        el.innerHTML = '<option value="">Todos los docentes</option>' + opciones;
+        if (val) el.value = val;
+      });
+      const asigDoc = $('#asigDocente');
+      if (asigDoc) {
+        const val = asigDoc.value;
+        asigDoc.innerHTML = opciones;
+        if (val) asigDoc.value = val;
+      }
+    } catch (_) {}
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* DIRECCIÓN / ADMIN: Panel de Vacantes, Módulos, Horarios y Carga     */
+  /* ------------------------------------------------------------------ */
+  async function cargarVacantes() {
+    aplicarProgramaUI();
+    await llenarSelectDocentesEstudiantes();
+    const params = new URLSearchParams();
+    params.set('programa', acadState.programaActivo);
+    const nivel = $('#vacFiltroNivel') ? $('#vacFiltroNivel').value : '';
+    const docId = $('#vacFiltroDocente') ? $('#vacFiltroDocente').value : '';
+    if (nivel && acadState.programaActivo !== 'NEUROKIDS') params.set('nivel', nivel);
+    if (docId) params.set('docente_id', docId);
+
+    const [asignaciones, modulos, horarios] = await Promise.all([
+      api(`/api/asignaciones?${params.toString()}`),
+      api(`/api/modulos?programa=${encodeURIComponent(acadState.programaActivo)}`),
+      api('/api/horarios'),
+    ]);
+    acadState.asignaciones = asignaciones;
+    acadState.modulos = modulos;
+    acadState.horarios = horarios;
+
+    pintarTarjetasVacantes(asignaciones);
+    if (esDirectora()) {
+      pintarModulos(modulos);
+      pintarHorarios(horarios);
+    }
+  }
+
+  function pintarTarjetasVacantes(asignaciones) {
+    const cont = $('#listaVacantes');
+    const vacio = $('#vacVacio');
+    vacio.hidden = asignaciones.length > 0;
+    cont.innerHTML = asignaciones
+      .map((a) => {
+        const pct = a.capacidad_maxima
+          ? Math.min(100, Math.round((a.matriculados_actuales / a.capacidad_maxima) * 100))
+          : 100;
+        const lleno = a.vacantes_disponibles <= 0;
+        const badgeCls =
+          a.semaforo === 'ROJO'
+            ? 'badge bg-rose-100 text-rose-800 dark:bg-rose-900/50 dark:text-rose-300'
+            : a.semaforo === 'AMBAR'
+            ? 'badge-tardanza'
+            : 'badge-puntual';
+        const barCls =
+          a.semaforo === 'ROJO'
+            ? 'bg-rose-500'
+            : a.semaforo === 'AMBAR'
+            ? 'bg-amber-500'
+            : 'bg-emerald-500';
+        const estadoTxt = lleno
+          ? 'SIN VACANTES / LLENO'
+          : `${a.vacantes_disponibles} vacante${a.vacantes_disponibles === 1 ? '' : 's'} libre${a.vacantes_disponibles === 1 ? '' : 's'}`;
+
+        return `
+        <div class="card p-4 ${a.activo ? '' : 'opacity-60'}">
+          <div class="flex items-start justify-between gap-2">
+            <div class="min-w-0">
+              <div class="mb-1 flex flex-wrap gap-1">
+                <span class="badge-neutral">${esc(a.nivel)}</span>
+                ${a.requiere_acta_recojo ? '<span class="badge-tardanza">Acta 15m</span>' : ''}
+              </div>
+              <p class="truncate text-base font-bold text-slate-900 dark:text-white">${esc(a.modulo_nombre)}</p>
+              <p class="text-xs font-semibold text-emerald-600 dark:text-emerald-400">${esc(a.horario_nombre)} · ${esc(a.horario_texto)}</p>
+              <p class="mt-0.5 truncate text-xs text-slate-500 dark:text-slate-400">Docente: ${esc(a.docente_nombre)}</p>
+            </div>
+            <span class="${badgeCls}">${estadoTxt}</span>
+          </div>
+          <div class="mt-3">
+            <div class="mb-1 flex justify-between text-xs font-semibold text-slate-600 dark:text-slate-300">
+              <span>${a.matriculados_actuales} / ${a.capacidad_maxima} alumnos</span>
+              <span>${pct}%</span>
+            </div>
+            <div class="h-2.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+              <div class="h-full rounded-full ${barCls} transition-all" style="width:${pct}%"></div>
+            </div>
+          </div>
+          <div class="mt-3 flex flex-wrap gap-2 border-t border-slate-100 pt-3 dark:border-slate-800">
+            <button type="button" class="btn-primary flex-1 !py-1.5 text-xs"
+                    data-matricular-asig="${a.id}" data-nivel="${esc(a.nivel)}" data-programa="${esc(a.programa || acadState.programaActivo)}" ${lleno || !a.activo ? 'disabled' : ''}>
+              ${lleno ? 'Cupo lleno' : 'Matricular aquí'}
+            </button>
+            ${
+              esDirectora()
+                ? `<button type="button" class="btn-soft !px-2.5 !py-1.5 text-xs" data-edit-asig="${a.id}">Editar</button>
+                   <button type="button" class="btn-soft !px-2.5 !py-1.5 text-xs !text-rose-600" data-del-asig="${a.id}">Quitar</button>`
+                : ''
+            }
+          </div>
+        </div>`;
+      })
+      .join('');
+
+    $$('[data-matricular-asig]', cont).forEach((btn) => {
+      btn.addEventListener('click', () => {
+        abrirFormEstudiante(
+          null,
+          Number(btn.dataset.matricularAsig),
+          btn.dataset.nivel,
+          btn.dataset.programa || acadState.programaActivo
+        );
+      });
+    });
+    $$('[data-edit-asig]', cont).forEach((btn) => {
+      btn.addEventListener('click', () => abrirFormAsignacion(Number(btn.dataset.editAsig)));
+    });
+    $$('[data-del-asig]', cont).forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        if (!confirm('¿Eliminar esta asignación de carga académica?')) return;
+        try {
+          await api(`/api/asignaciones/${btn.dataset.delAsig}`, { method: 'DELETE' });
+          toast('Asignación eliminada.', 'ok');
+          cargarVacantes();
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      });
+    });
+  }
+
+  function pintarModulos(modulos) {
+    const cont = $('#listaModulos');
+    $('#modVacio').hidden = modulos.length > 0;
+    cont.innerHTML = modulos
+      .map(
+        (m) => `
+      <div class="flex items-center justify-between gap-2 rounded-xl border border-slate-200 px-3 py-2 dark:border-slate-800">
+        <div class="min-w-0">
+          <p class="truncate text-sm font-bold text-slate-800 dark:text-slate-100">${esc(m.nombre)}
+            <span class="ml-1 badge-neutral">${esc(m.nivel)}</span>
+          </p>
+          ${m.descripcion ? `<p class="truncate text-xs text-slate-400">${esc(m.descripcion)}</p>` : ''}
+        </div>
+        <div class="flex shrink-0 gap-1.5">
+          <button type="button" class="btn-soft !px-2 !py-1 text-xs" data-edit-mod="${m.id}">Editar</button>
+          <button type="button" class="btn-soft !px-2 !py-1 text-xs !text-rose-600" data-del-mod="${m.id}">Eliminar</button>
+        </div>
+      </div>`
+      )
+      .join('');
+
+    $$('[data-edit-mod]', cont).forEach((btn) => {
+      btn.addEventListener('click', () => abrirFormModulo(Number(btn.dataset.editMod)));
+    });
+    $$('[data-del-mod]', cont).forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        if (!confirm('¿Eliminar este módulo? Se quitarán sus asignaciones asociadas.')) return;
+        try {
+          await api(`/api/modulos/${btn.dataset.delMod}`, { method: 'DELETE' });
+          toast('Módulo eliminado.', 'ok');
+          cargarVacantes();
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      });
+    });
+  }
+
+  function pintarHorarios(horarios) {
+    const cont = $('#listaHorarios');
+    $('#horVacio').hidden = horarios.length > 0;
+    cont.innerHTML = horarios
+      .map(
+        (h) => `
+      <div class="flex items-center justify-between gap-2 rounded-xl border border-slate-200 px-3 py-2 dark:border-slate-800">
+        <div class="min-w-0">
+          <p class="truncate text-sm font-bold text-slate-800 dark:text-slate-100">${esc(h.nombre)}
+            ${h.requiere_acta_recojo ? '<span class="ml-1 badge-tardanza">Acta 15 min</span>' : ''}
+          </p>
+          <p class="text-xs font-semibold text-emerald-600 dark:text-emerald-400">${esc(h.rango_texto)}</p>
+        </div>
+        <div class="flex shrink-0 gap-1.5">
+          <button type="button" class="btn-soft !px-2 !py-1 text-xs" data-edit-hor="${h.id}">Editar</button>
+          <button type="button" class="btn-soft !px-2 !py-1 text-xs !text-rose-600" data-del-hor="${h.id}">Eliminar</button>
+        </div>
+      </div>`
+      )
+      .join('');
+
+    $$('[data-edit-hor]', cont).forEach((btn) => {
+      btn.addEventListener('click', () => abrirFormHorario(Number(btn.dataset.editHor)));
+    });
+    $$('[data-del-hor]', cont).forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        if (!confirm('¿Eliminar este horario?')) return;
+        try {
+          await api(`/api/horarios/${btn.dataset.delHor}`, { method: 'DELETE' });
+          toast('Horario eliminado.', 'ok');
+          cargarVacantes();
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      });
+    });
+  }
+
+  function abrirFormHorario(id = null) {
+    $('#formHorario').reset();
+    $('#horId').value = id || '';
+    if (id) {
+      const h = acadState.horarios.find((x) => x.id === id);
+      if (h) {
+        $('#modalHorarioTitulo').textContent = `Editar ${h.nombre}`;
+        $('#horNombre').value = h.nombre;
+        $('#horInicio').value = hhmm(h.hora_inicio);
+        $('#horFin').value = hhmm(h.hora_fin);
+        $('#horActivo').checked = !!h.activo;
+        if ($('#horRequiereActa')) $('#horRequiereActa').checked = !!h.requiere_acta_recojo;
+      }
+    } else {
+      $('#modalHorarioTitulo').textContent = 'Nuevo horario';
+      $('#horActivo').checked = true;
+      if ($('#horRequiereActa')) $('#horRequiereActa').checked = false;
+    }
+    abrirModal('modalHorario');
+  }
+
+  function sincronizarProgramaModulo() {
+    const selProg = $('#modPrograma');
+    const selNivel = $('#modNivel');
+    if (!selProg || !selNivel) return;
+    const esNeuro = selProg.value === 'NEUROKIDS';
+    const optSec = selNivel.querySelector('option[value="SECUNDARIA"]');
+    if (optSec) optSec.disabled = esNeuro;
+    if (esNeuro) selNivel.value = 'PRIMARIA';
+  }
+
+  function abrirFormModulo(id = null) {
+    $('#formModulo').reset();
+    $('#modId').value = id || '';
+    if (id) {
+      const m = acadState.modulos.find((x) => x.id === id);
+      if (m) {
+        $('#modalModuloTitulo').textContent = `Editar ${m.nombre}`;
+        if ($('#modPrograma')) $('#modPrograma').value = m.programa || acadState.programaActivo;
+        $('#modNombre').value = m.nombre;
+        $('#modNivel').value = m.nivel;
+        $('#modDesc').value = m.descripcion || '';
+        $('#modActivo').checked = !!m.activo;
+      }
+    } else {
+      $('#modalModuloTitulo').textContent = `Nuevo módulo (${nombrePrograma(acadState.programaActivo)})`;
+      if ($('#modPrograma')) $('#modPrograma').value = acadState.programaActivo;
+      $('#modNivel').value = 'PRIMARIA';
+      $('#modActivo').checked = true;
+    }
+    sincronizarProgramaModulo();
+    abrirModal('modalModulo');
+  }
+
+  async function abrirFormAsignacion(id = null) {
+    await llenarSelectDocentesEstudiantes();
+    const prog = acadState.programaActivo;
+    const [mods, hors] = await Promise.all([
+      api(`/api/modulos?programa=${encodeURIComponent(prog)}`),
+      api('/api/horarios'),
+    ]);
+    acadState.modulos = mods;
+    acadState.horarios = hors;
+
+    $('#asigModulo').innerHTML = mods
+      .filter((m) => m.activo)
+      .map((m) => `<option value="${m.id}">${esc(m.nombre)} (${nombrePrograma(m.programa)} · ${esc(m.nivel)})</option>`)
+      .join('');
+    $('#asigHorario').innerHTML = hors
+      .filter((h) => h.activo)
+      .map(
+        (h) =>
+          `<option value="${h.id}">${esc(h.nombre)} · ${esc(h.rango_texto)}${h.requiere_acta_recojo ? ' [Acta 15m]' : ''}</option>`
+      )
+      .join('');
+
+    $('#formAsignacion').reset();
+    $('#asigId').value = id || '';
+    if (id) {
+      const a = acadState.asignaciones.find((x) => x.id === id);
+      if (a) {
+        $('#modalAsigTitulo').textContent = 'Editar asignación';
+        $('#asigDocente').value = String(a.docente_id);
+        $('#asigModulo').value = String(a.modulo_id);
+        $('#asigHorario').value = String(a.horario_id);
+        $('#asigCapacidad').value = a.capacidad_maxima;
+        $('#asigActivo').checked = !!a.activo;
+      }
+    } else {
+      $('#modalAsigTitulo').textContent = 'Asignar docente a módulo y horario';
+      $('#asigCapacidad').value = 20;
+      $('#asigActivo').checked = true;
+    }
+    abrirModal('modalAsignacion');
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* DIRECCIÓN / ADMIN: Estudiantes                                      */
+  /* ------------------------------------------------------------------ */
+  async function llenarSelectAsignacionesMatricula(
+    nivelFiltro = '',
+    asignacionActualId = null,
+    programaFiltro = null
+  ) {
+    const prog = programaFiltro || ($('#estPrograma') ? $('#estPrograma').value : acadState.programaActivo);
+    const asignaciones = await api('/api/asignaciones?solo_activos=true');
+    acadState.asignaciones = asignaciones;
+    const sel = $('#estAsignacion');
+    if (!sel) return;
+
+    const delPrograma = asignaciones.filter(
+      (a) => (a.programa || 'MATEMATICAS') === prog || a.id === Number(asignacionActualId)
+    );
+    const filtradas = nivelFiltro
+      ? delPrograma.filter((a) => a.nivel === nivelFiltro || a.id === Number(asignacionActualId))
+      : delPrograma;
+    const listaFinal = filtradas.length ? filtradas : delPrograma;
+
+    sel.innerHTML =
+      '<option value="">Selecciona un módulo y horario...</option>' +
+      listaFinal
+        .map((a) => {
+          const lleno = a.vacantes_disponibles <= 0 && a.id !== Number(asignacionActualId);
+          const cupoTxt =
+            a.vacantes_disponibles <= 0
+              ? 'SIN VACANTES / LLENO'
+              : `${a.vacantes_disponibles} vacante${a.vacantes_disponibles === 1 ? '' : 's'}`;
+          return `<option value="${a.id}" data-vacantes="${a.vacantes_disponibles}" data-requiere-acta="${
+            a.requiere_acta_recojo ? '1' : '0'
+          }" ${lleno ? 'disabled' : ''}>${esc(
+            a.modulo_nombre
+          )} | ${esc(a.horario_texto)} — ${esc(a.docente_nombre)} (${cupoTxt})${
+            a.requiere_acta_recojo ? ' [Acta 15m]' : ''
+          }</option>`;
+        })
+        .join('');
+
+    if (asignacionActualId) {
+      sel.value = String(asignacionActualId);
+    }
+    verificarVacanteSeleccionada(asignacionActualId);
+  }
+
+  function actualizarCheckActaPorAsignacion(mantenerActual = false) {
+    const sel = $('#estAsignacion');
+    const chk = $('#estGeneraActa');
+    const hint = $('#estActaHint');
+    if (!sel || !chk) return;
+    const val = Number(sel.value || 0);
+    const asig = acadState.asignaciones.find((a) => a.id === val);
+    if (!mantenerActual) {
+      chk.checked = !!(asig && asig.requiere_acta_recojo);
+    }
+    if (hint) {
+      hint.textContent =
+        asig && asig.requiere_acta_recojo
+          ? 'Horario de cierre detectado: el Acta de Compromiso (15 min) se marcó automáticamente.'
+          : 'Opcional en este horario: puedes marcarlo manualmente si el apoderado solicita el acta.';
+    }
+  }
+
+  function sincronizarProgramaEstudiante(programa, gradoActual = '') {
+    const selNivel = $('#estNivel');
+    if (!selNivel) return;
+    const esNeuro = programa === 'NEUROKIDS';
+    const optSec = selNivel.querySelector('option[value="SECUNDARIA"]');
+    if (optSec) optSec.disabled = esNeuro;
+    if (esNeuro) {
+      selNivel.value = 'PRIMARIA';
+      poblarGradosCascada('PRIMARIA', gradoActual);
+    } else {
+      poblarGradosCascada(selNivel.value || 'PRIMARIA', gradoActual);
+    }
+  }
+
+  function verificarVacanteSeleccionada(asignacionOriginalId = null) {
+    const sel = $('#estAsignacion');
+    const aviso = $('#estVacanteAviso');
+    const btn = $('#btnGuardarEstudiante');
+    if (!sel || !aviso || !btn) return;
+    const val = Number(sel.value || 0);
+    if (!val) {
+      aviso.classList.add('hidden');
+      btn.disabled = false;
+      return;
+    }
+    const asig = acadState.asignaciones.find((a) => a.id === val);
+    if (asig && asig.vacantes_disponibles <= 0 && val !== Number(asignacionOriginalId)) {
+      aviso.textContent = 'No quedan vacantes disponibles en este módulo y horario';
+      aviso.classList.remove('hidden');
+      btn.disabled = true;
+    } else {
+      aviso.classList.add('hidden');
+      btn.disabled = false;
+    }
+  }
+
+  async function cargarEstudiantes() {
+    aplicarProgramaUI();
+    await llenarSelectDocentesEstudiantes();
+    const params = new URLSearchParams();
+    params.set('programa', acadState.programaActivo);
+    const q = ($('#estBuscar') ? $('#estBuscar').value : '').trim();
+    const nivel = $('#estFiltroNivel') ? $('#estFiltroNivel').value : '';
+    const docId = $('#estFiltroDocente') ? $('#estFiltroDocente').value : '';
+    const vig = $('#estFiltroVigencia') ? $('#estFiltroVigencia').value : '';
+    if (q) params.set('q', q);
+    if (nivel && acadState.programaActivo !== 'NEUROKIDS') params.set('nivel', nivel);
+    if (docId) params.set('docente_id', docId);
+    if (vig) params.set('vigencia', vig);
+
+    const lista = await api(`/api/estudiantes?${params.toString()}`);
+    acadState.estudiantes = lista;
+
+    $('#estStatTotal').textContent = lista.length;
+    $('#estStatVigentes').textContent = lista.filter((x) => x.estado_vigencia === 'VIGENTE').length;
+    $('#estStatGracia').textContent = lista.filter((x) => x.estado_vigencia === 'GRACIA').length;
+    $('#estStatCaducados').textContent = lista.filter((x) => x.estado_vigencia === 'CADUCADO').length;
+    $('#estStatAdelanto').textContent = soles(lista.reduce((s, x) => s + Number(x.adelanto || 0), 0));
+    $('#estStatSaldo').textContent = soles(lista.reduce((s, x) => s + Number(x.saldo || 0), 0));
+
+    const tbody = $('#listaEstudiantes');
+    $('#estVacio').hidden = lista.length > 0;
+    tbody.innerHTML = lista
+      .map(
+        (e) => `
+      <tr class="${e.estado_vigencia === 'CADUCADO' ? 'opacity-70' : ''}">
+        <td class="td whitespace-nowrap">
+          <p class="font-mono text-xs font-bold text-slate-900 dark:text-white">${esc(e.numero_matricula)}</p>
+          <p class="font-mono text-[11px] font-semibold text-emerald-600 dark:text-emerald-400">${esc(e.qr_token)}</p>
+        </td>
+        <td class="td">
+          <p class="font-semibold text-slate-900 dark:text-white">${esc(e.nombre_completo)}</p>
+          <p class="text-xs text-slate-500 dark:text-slate-400">${esc(e.nivel)} · ${esc(e.grado)}${e.edad ? ` · ${e.edad} años` : ''}</p>
+        </td>
+        <td class="td">
+          <p class="text-xs font-medium text-slate-800 dark:text-slate-200">${esc(e.apoderado_nombre || '—')}</p>
+          <p class="text-[11px] text-slate-500 dark:text-slate-400">${esc(e.apoderado_telefono || '')}</p>
+        </td>
+        <td class="td whitespace-nowrap text-xs">
+          <p class="font-medium text-emerald-600 dark:text-emerald-400">Adelanto: ${soles(e.adelanto)}</p>
+          <p class="font-bold ${Number(e.saldo) > 0 ? 'text-amber-600 dark:text-amber-400' : 'text-slate-400'}">Saldo: ${soles(e.saldo)}</p>
+        </td>
+        <td class="td text-xs">
+          <p class="font-semibold text-slate-800 dark:text-slate-100">${esc(e.modulo_nombre || 'Sin módulo')} · ${esc(e.horario_texto || '')}</p>
+          <p class="text-[11px] text-slate-500 dark:text-slate-400">${esc(e.docente_nombre || 'Sin asignar')}</p>
+        </td>
+        <td class="td whitespace-nowrap text-xs">
+          <p>${fechaCorta(e.fecha_comienzo)}</p>
+          <p class="text-slate-400">al ${fechaCorta(e.fecha_finalizacion)}</p>
+          ${e.genera_acta_recojo ? '<span class="badge-tardanza mt-0.5 inline-block">Acta 15m</span>' : ''}
+        </td>
+        <td class="td whitespace-nowrap">${badgeVigenciaHTML(e)}</td>
+        <td class="td text-right whitespace-nowrap">
+          ${
+            e.genera_acta_recojo
+              ? `<button class="btn-soft !px-2 !py-1 text-xs" data-est-acta="${e.id}" title="Imprimir Acta de Compromiso A4">Acta A4</button>`
+              : ''
+          }
+          <button class="btn-soft !px-2 !py-1 text-xs" data-est-cred="${e.id}">QR PNG</button>
+          <button class="btn-soft !px-2 !py-1 text-xs" data-est-edit="${e.id}">Editar</button>
+          <button class="btn-soft !px-2 !py-1 text-xs !text-rose-600" data-est-del="${e.id}">Eliminar</button>
+        </td>
+      </tr>`
+      )
+      .join('');
+
+    $$('[data-est-acta]', tbody).forEach((btn) => {
+      btn.addEventListener('click', () => abrirActaEstudiante(Number(btn.dataset.estActa)));
+    });
+
+    $$('[data-est-cred]', tbody).forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const est = acadState.estudiantes.find((x) => x.id === Number(btn.dataset.estCred));
+        if (est) abrirCredencialEstudiante(est.id, est.nombre_completo, est.qr_token);
+      });
+    });
+
+    $$('[data-est-edit]', tbody).forEach((btn) => {
+      btn.addEventListener('click', () => abrirFormEstudiante(Number(btn.dataset.estEdit)));
+    });
+
+    $$('[data-est-del]', tbody).forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const est = acadState.estudiantes.find((x) => x.id === Number(btn.dataset.estDel));
+        if (!est) return;
+        if (!confirm(`¿Eliminar al estudiante ${est.nombre_completo}? Se perderán sus asistencias y notas.`)) return;
+        try {
+          await api(`/api/estudiantes/${est.id}`, { method: 'DELETE' });
+          toast('Estudiante eliminado.', 'ok');
+          cargarEstudiantes();
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      });
+    });
+  }
+
+  async function abrirFormEstudiante(
+    id = null,
+    presetAsignacionId = null,
+    presetNivel = null,
+    presetPrograma = null
+  ) {
+    const form = $('#formEstudiante');
+    form.reset();
+    $('#estId').value = id || '';
+
+    let programa = presetPrograma || acadState.programaActivo || 'MATEMATICAS';
+    let nivel = presetNivel || 'PRIMARIA';
+    let grado = '';
+    let asigId = presetAsignacionId || null;
+    let generaActa = false;
+
+    if (id) {
+      const e = acadState.estudiantes.find((x) => x.id === id);
+      if (e) {
+        programa = e.programa || programa;
+        nivel = e.nivel || 'PRIMARIA';
+        grado = e.grado || '';
+        asigId = e.asignacion_id || null;
+        generaActa = !!e.genera_acta_recojo;
+        $('#modalEstudianteTitulo').textContent = `Editar a ${e.nombre_completo}`;
+        $('#estMatricula').value = e.numero_matricula || '';
+        $('#estNombres').value = e.nombres || '';
+        $('#estApellidos').value = e.apellidos || '';
+        $('#estEdad').value = e.edad ?? '';
+        $('#estAdelanto').value = Number(e.adelanto || 0).toFixed(2);
+        $('#estSaldo').value = Number(e.saldo || 0).toFixed(2);
+        $('#estApoderado').value = e.apoderado_nombre || '';
+        $('#estApoderadoTel').value = e.apoderado_telefono || '';
+        $('#estFechaInicio').value = e.fecha_comienzo;
+        $('#estFechaFin').value = e.fecha_finalizacion;
+      }
+    } else {
+      $('#modalEstudianteTitulo').textContent = `Matricular en ${nombrePrograma(programa)}`;
+      $('#estFechaInicio').value = hoyISO();
+      $('#estFechaFin').value = sumarDias(hoyISO(), 30);
+      $('#estAdelanto').value = '0.00';
+      $('#estSaldo').value = '0.00';
+    }
+
+    if (programa === 'NEUROKIDS') nivel = 'PRIMARIA';
+    if ($('#estPrograma')) $('#estPrograma').value = programa;
+    $('#estNivel').value = nivel;
+    sincronizarProgramaEstudiante(programa, grado);
+    $('#estAsignacion').dataset.originalId = asigId ? String(asigId) : '';
+    await llenarSelectAsignacionesMatricula(nivel, asigId, programa);
+    if (id) {
+      if ($('#estGeneraActa')) $('#estGeneraActa').checked = generaActa;
+      actualizarCheckActaPorAsignacion(true);
+    } else {
+      actualizarCheckActaPorAsignacion(false);
+    }
+    abrirModal('modalEstudiante');
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* DIRECCIÓN / ADMIN: Reportes Académicos                              */
+  /* ------------------------------------------------------------------ */
+  async function cargarReportesAcademicos() {
+    await llenarSelectDocentesEstudiantes();
+    if (!$('#repAcadDesde').value) $('#repAcadDesde').value = `${hoyISO().slice(0, 7)}-01`;
+    if (!$('#repAcadHasta').value) $('#repAcadHasta').value = hoyISO();
+
+    const params = new URLSearchParams({
+      desde: $('#repAcadDesde').value,
+      hasta: $('#repAcadHasta').value,
+    });
+    if ($('#repAcadPrograma') && $('#repAcadPrograma').value) {
+      params.set('programa', $('#repAcadPrograma').value);
+    }
+    if ($('#repAcadDocente').value) params.set('docente_id', $('#repAcadDocente').value);
+
+    const data = await api(`/api/academico/reportes?${params.toString()}`);
+    const r = data.resumen || {};
+    $('#repAcadTotalEst').textContent = r.total_estudiantes ?? 0;
+    $('#repAcadAsist').textContent = r.asistencias_periodo ?? 0;
+    $('#repAcadEx').textContent = r.examenes ?? 0;
+    $('#repAcadSaldo').textContent = soles(r.total_saldo);
+
+    const asists = data.asistencias || [];
+    $('#repAcadAsistVacio').hidden = asists.length > 0;
+    $('#repAcadTablaAsist').innerHTML = asists
+      .map(
+        (a) => `
+      <tr>
+        <td class="td whitespace-nowrap text-xs">${fechaCorta(a.fecha)} ${a.hora_escaneo ? hhmm(a.hora_escaneo) : ''}</td>
+        <td class="td text-xs">
+          <p class="font-semibold">${esc(a.estudiante_nombre)}</p>
+          <p class="text-[11px] text-slate-400">${esc(a.estudiante_grado)} ${a.modulo_nombre ? '· ' + esc(a.modulo_nombre) : ''}</p>
+        </td>
+        <td class="td text-xs">${esc(a.docente_nombre || '—')}</td>
+        <td class="td">${badgeAsistenciaEstHTML(a.estado)}</td>
+      </tr>`
+      )
+      .join('');
+
+    const obs = data.observaciones || [];
+    $('#repAcadObsVacio').hidden = obs.length > 0;
+    $('#repAcadListaObs').innerHTML = obs
+      .map(
+        (o) => `
+      <div class="p-3">
+        <div class="flex items-center justify-between gap-2 text-xs">
+          <span class="font-bold text-slate-800 dark:text-slate-100">${esc(o.estudiante_nombre)}</span>
+          <span class="text-slate-400">${fechaCorta(o.fecha)} · ${esc(o.docente_nombre)}</span>
+        </div>
+        <p class="mt-1 text-sm text-slate-600 dark:text-slate-300">${esc(o.comentario)}</p>
+      </div>`
+      )
+      .join('');
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* PORTAL DOCENTE: Selector de Bloque y Mis Alumnos                    */
+  /* ------------------------------------------------------------------ */
+  async function cargarBloquesPortal() {
+    const data = await api('/api/portal/bloques');
+    acadState.portalBloques = data.bloques || [];
+    const sel = $('#portalBloqueSelect');
+    const badge = $('#portalBloqueBadge');
+    if (!sel) return;
+
+    const prev = acadState.portalBloqueId;
+    sel.innerHTML = acadState.portalBloques.length
+      ? acadState.portalBloques
+          .map(
+            (b) =>
+              `<option value="${b.id}">[${nombrePrograma(b.programa)}] ${esc(b.modulo_nombre)} | ${esc(b.horario_texto)} (${b.matriculados_actuales} activos)</option>`
+          )
+          .join('') + '<option value="">Todos mis bloques</option>'
+      : '<option value="">Todos mis alumnos</option>';
+
+    if (prev !== undefined && prev !== '' && acadState.portalBloques.some((b) => String(b.id) === String(prev))) {
+      sel.value = String(prev);
+    } else if (data.bloque_actual_id) {
+      sel.value = String(data.bloque_actual_id);
+    } else {
+      sel.value = '';
+    }
+    acadState.portalBloqueId = sel.value;
+
+    const activo = acadState.portalBloques.find((b) => String(b.id) === String(sel.value));
+    if (badge) {
+      badge.textContent = activo
+        ? `${nombrePrograma(activo.programa)} · ${activo.nivel} · Aforo ${activo.matriculados_actuales}/${activo.capacidad_maxima}`
+        : `${acadState.portalBloques.length} bloque(s) asignado(s)`;
+    }
+  }
+
+  function bloqueParam() {
+    return acadState.portalBloqueId ? `asignacion_id=${encodeURIComponent(acadState.portalBloqueId)}` : '';
+  }
+
+  function solicitarConfirmacionManual(est, estadoInicial) {
+    abrirConfirmacionAsistenciaEst({
+      est,
+      estadoInicial,
+      esEscaneo: false,
+      onConfirm: async (estadoElegido) => {
+        try {
+          await api('/api/portal/asistencias/manual', {
+            method: 'POST',
+            body: {
+              estudiante_id: est.id,
+              estado: estadoElegido,
+              asignacion_id: acadState.portalBloqueId ? Number(acadState.portalBloqueId) : null,
+            },
+          });
+          toast(`Asistencia confirmada como ${estadoElegido} para ${est.nombre_completo}.`, 'ok');
+          cargarPortalAlumnos();
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      },
+    });
+  }
+
+  function pintarChecklistNeurokids(alumnos) {
+    const card = $('#neurokidsListaCard');
+    const body = $('#neurokidsListaBody');
+    if (!card || !body) return;
+    const activo = acadState.portalBloques.find((b) => String(b.id) === String(acadState.portalBloqueId));
+    const esNeuro =
+      (activo && activo.programa === 'NEUROKIDS') ||
+      (!activo && alumnos.length > 0 && alumnos.every((a) => a.programa === 'NEUROKIDS'));
+    card.hidden = !esNeuro || alumnos.length === 0;
+    if (card.hidden) {
+      body.innerHTML = '';
+      return;
+    }
+
+    body.innerHTML = alumnos
+      .map((a) => {
+        const hoy = a.asistencia_hoy || '';
+        const btnCls = (estVal, base) =>
+          hoy === estVal
+            ? estVal === 'FALTA'
+              ? 'rounded-lg bg-rose-600 px-2.5 py-1.5 text-xs font-bold text-white'
+              : estVal === 'TARDANZA'
+              ? 'rounded-lg bg-amber-500 px-2.5 py-1.5 text-xs font-bold text-white'
+              : 'rounded-lg bg-emerald-600 px-2.5 py-1.5 text-xs font-bold text-white'
+            : base;
+        return `
+        <div class="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5">
+          <div class="min-w-0 flex-1">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <span class="truncate text-sm font-bold text-slate-900 dark:text-white">${esc(a.nombre_completo)}</span>
+              ${badgeVigenciaHTML(a)}
+            </div>
+            <p class="text-xs text-slate-500 dark:text-slate-400">
+              ${esc(a.numero_matricula)} · ${esc(a.grado)}${a.modulo_nombre ? ' · ' + esc(a.modulo_nombre) : ''}
+            </p>
+          </div>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button type="button" class="${btnCls('PRESENTE', 'btn-soft !px-2.5 !py-1.5 text-xs')}"
+                    data-nk-asist="${a.id}" data-estado="PRESENTE" ${!a.permite_escaneo ? 'disabled' : ''}>Presente</button>
+            <button type="button" class="${btnCls('TARDANZA', 'btn-soft !px-2.5 !py-1.5 text-xs')}"
+                    data-nk-asist="${a.id}" data-estado="TARDANZA" ${!a.permite_escaneo ? 'disabled' : ''}>Tardanza</button>
+            <button type="button" class="${btnCls('FALTA', 'btn-soft !px-2.5 !py-1.5 text-xs !text-rose-600')}"
+                    data-nk-asist="${a.id}" data-estado="FALTA">Falta</button>
+            <button type="button" class="btn-soft !px-2.5 !py-1.5 text-xs" data-nk-obs="${a.id}">Obs. (${a.total_observaciones || 0})</button>
+          </div>
+        </div>`;
+      })
+      .join('');
+
+    $$('[data-nk-asist]', body).forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const est = acadState.portalAlumnos.find((x) => x.id === Number(btn.dataset.nkAsist));
+        if (est) solicitarConfirmacionManual(est, btn.dataset.estado);
+      });
+    });
+    $$('[data-nk-obs]', body).forEach((btn) => {
+      btn.addEventListener('click', () => abrirDetalleAlumno(Number(btn.dataset.nkObs)));
+    });
+  }
+
+  async function cargarPortalAlumnos() {
+    await cargarBloquesPortal();
+    const q = ($('#portalBuscarAlumno') ? $('#portalBuscarAlumno').value : '').trim();
+    const qp = new URLSearchParams();
+    if (acadState.portalBloqueId) qp.set('asignacion_id', acadState.portalBloqueId);
+    const qpAl = new URLSearchParams(qp);
+    if (q) qpAl.set('q', q);
+
+    const [resumen, alumnos] = await Promise.all([
+      api(`/api/portal/resumen?${qp.toString()}`),
+      api(`/api/portal/alumnos?${qpAl.toString()}`),
+    ]);
+    acadState.portalAlumnos = alumnos;
+
+    const nom = (resumen.docente && resumen.docente.nombre) || (USER && USER.nombre) || 'Docente';
+    $('#portalSaludo').textContent = `Portal Docente · ${nom}`;
+    $('#pStatTotal').textContent = resumen.total_alumnos ?? 0;
+    $('#pStatVigentes').textContent = resumen.vigentes ?? 0;
+    $('#pStatGracia').textContent = resumen.en_gracia ?? 0;
+    $('#pStatAsistHoy').textContent = resumen.asistencias_hoy ?? 0;
+    $('#pStatExamenes').textContent = resumen.total_examenes ?? 0;
+
+    pintarChecklistNeurokids(alumnos);
+
+    const cont = $('#portalListaAlumnos');
+    $('#portalAlumnosVacio').hidden = alumnos.length > 0;
+    cont.innerHTML = alumnos
+      .map(
+        (a) => `
+      <div class="card card-hover p-4">
+        <div class="flex items-start justify-between gap-2">
+          <div class="min-w-0">
+            <p class="font-mono text-[11px] font-bold text-emerald-600 dark:text-emerald-400">[${esc(nombrePrograma(a.programa))}] ${esc(a.numero_matricula)} · ${esc(a.qr_token)}</p>
+            <p class="truncate text-base font-bold text-slate-900 dark:text-white">${esc(a.nombre_completo)}</p>
+            <p class="text-xs font-medium text-slate-500 dark:text-slate-400">${esc(a.nivel)} · ${esc(a.grado)}${a.edad ? ` · ${a.edad} años` : ''}</p>
+            <p class="text-[11px] font-semibold text-slate-500 dark:text-slate-400">${esc(a.modulo_nombre)} · ${esc(a.horario_texto)}</p>
+          </div>
+          ${badgeVigenciaHTML(a)}
+        </div>
+        <p class="mt-2 text-xs text-slate-500 dark:text-slate-400">
+          Periodo: ${fechaCorta(a.fecha_comienzo)} al ${fechaCorta(a.fecha_finalizacion)}
+        </p>
+        <div class="mt-2 flex items-center justify-between gap-2">
+          <span class="text-xs font-semibold text-slate-500 dark:text-slate-400">Hoy:</span>
+          ${badgeAsistenciaEstHTML(a.asistencia_hoy)}
+        </div>
+        <div class="mt-3 flex flex-wrap gap-1.5 border-t border-slate-100 pt-3 dark:border-slate-800">
+          <button type="button" class="btn-soft !px-2 !py-1 text-xs" data-asist-manual="${a.id}" data-estado="PRESENTE" ${!a.permite_escaneo ? 'disabled' : ''}>Presente</button>
+          <button type="button" class="btn-soft !px-2 !py-1 text-xs" data-asist-manual="${a.id}" data-estado="TARDANZA" ${!a.permite_escaneo ? 'disabled' : ''}>Tardanza</button>
+          <button type="button" class="btn-soft !px-2 !py-1 text-xs !text-rose-600" data-asist-manual="${a.id}" data-estado="FALTA">Falta</button>
+        </div>
+        <div class="mt-2 flex gap-2">
+          <button type="button" class="btn-primary flex-1 !py-2 text-xs" data-ver-detalle="${a.id}">
+            Notas y Obs. (${a.total_observaciones || 0})
+          </button>
+          <button type="button" class="btn-soft !px-3 !py-2 text-xs" data-portal-cred="${a.id}">QR</button>
+        </div>
+      </div>`
+      )
+      .join('');
+
+    $$('[data-asist-manual]', cont).forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const est = acadState.portalAlumnos.find((x) => x.id === Number(btn.dataset.asistManual));
+        if (est) solicitarConfirmacionManual(est, btn.dataset.estado);
+      });
+    });
+
+    $$('[data-ver-detalle]', cont).forEach((btn) => {
+      btn.addEventListener('click', () => abrirDetalleAlumno(Number(btn.dataset.verDetalle)));
+    });
+
+    $$('[data-portal-cred]', cont).forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const est = acadState.portalAlumnos.find((x) => x.id === Number(btn.dataset.portalCred));
+        if (est) abrirCredencialEstudiante(est.id, est.nombre_completo, est.qr_token);
+      });
+    });
+  }
+
+  async function abrirDetalleAlumno(estudianteId) {
+    const data = await api(`/api/portal/alumnos/${estudianteId}/detalle`);
+    const est = data.estudiante;
+    $('#obsEstudianteId').value = est.id;
+    $('#obsFecha').value = hoyISO();
+    $('#obsComentario').value = '';
+    $('#detAlumnoNombre').textContent = est.nombre_completo;
+    $('#detAlumnoMeta').textContent = `${est.numero_matricula} · ${est.nivel} · ${est.grado} · ${est.modulo_nombre} (${est.horario_texto})`;
+
+    const notasBox = $('#detAlumnoNotas');
+    const cals = data.calificaciones || [];
+    notasBox.innerHTML = cals.length
+      ? cals
+          .map(
+            (c) => `
+          <div class="flex items-center justify-between rounded-xl border border-slate-200 px-3 py-2 text-xs dark:border-slate-800">
+            <div>
+              <p class="font-semibold text-slate-800 dark:text-slate-100">${esc(c.examen_titulo)}</p>
+              <p class="text-[11px] text-slate-400">${c.fecha_evaluacion ? fechaCorta(c.fecha_evaluacion) : ''}</p>
+            </div>
+            <span class="font-mono text-sm font-extrabold text-emerald-600 dark:text-emerald-400">${Number(c.nota).toFixed(2)}</span>
+          </div>`
+          )
+          .join('')
+      : '<p class="text-xs text-slate-400">Sin calificaciones registradas.</p>';
+
+    const asistBox = $('#detAlumnoAsistencias');
+    const asists = data.asistencias || [];
+    asistBox.innerHTML = asists.length
+      ? asists
+          .slice(0, 8)
+          .map(
+            (a) => `
+          <div class="flex items-center justify-between rounded-xl border border-slate-200 px-3 py-2 text-xs dark:border-slate-800">
+            <span>${fechaCorta(a.fecha)}${a.hora_escaneo ? ' · ' + hhmm(a.hora_escaneo) : ''}</span>
+            ${badgeAsistenciaEstHTML(a.estado)}
+          </div>`
+          )
+          .join('')
+      : '<p class="text-xs text-slate-400">Sin asistencias registradas.</p>';
+
+    const obsBox = $('#detAlumnoObservaciones');
+    const obs = data.observaciones || [];
+    obsBox.innerHTML = obs.length
+      ? obs
+          .map(
+            (o) => `
+          <div class="flex items-start justify-between gap-2 rounded-xl border border-slate-200 p-3 dark:border-slate-800">
+            <div>
+              <p class="text-xs font-bold text-slate-500 dark:text-slate-400">${fechaCorta(o.fecha)}</p>
+              <p class="mt-0.5 text-sm text-slate-800 dark:text-slate-100">${esc(o.comentario)}</p>
+            </div>
+            <button type="button" class="btn-soft !px-2 !py-1 text-xs !text-rose-600" data-del-obs="${o.id}">Eliminar</button>
+          </div>`
+          )
+          .join('')
+      : '<p class="text-xs text-slate-400">No hay observaciones registradas.</p>';
+
+    $$('[data-del-obs]', obsBox).forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        try {
+          await api(`/api/portal/observaciones/${btn.dataset.delObs}`, { method: 'DELETE' });
+          toast('Observación eliminada.', 'ok');
+          await abrirDetalleAlumno(est.id);
+          cargarPortalAlumnos();
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      });
+    });
+
+    abrirModal('modalAlumnoDetalle');
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* PORTAL DOCENTE: Escáner QR de Alumnos (Optimistic UI < 150 ms)      */
+  /* ------------------------------------------------------------------ */
+  async function cargarPortalEscaner() {
+    await cargarBloquesPortal();
+    const bp = bloqueParam();
+    const [alumnos, asistsHoy] = await Promise.all([
+      api(`/api/portal/alumnos/scanner${bp ? '?' + bp : ''}`),
+      api(`/api/portal/asistencias?desde=${hoyISO()}&hasta=${hoyISO()}${bp ? '&' + bp : ''}`),
+    ]);
+    acadState.scannerAlumnos = alumnos;
+    acadState.escaneadosHoy.clear();
+    (asistsHoy || []).forEach((a) => {
+      const est = alumnos.find((x) => x.id === a.estudiante_id);
+      if (est) acadState.escaneadosHoy.set(est.qr_token, a);
+    });
+    const activo = acadState.portalBloques.find((b) => String(b.id) === String(acadState.portalBloqueId));
+    $('#portalScanInfo').textContent = activo
+      ? `${activo.modulo_nombre} (${activo.horario_texto}): ${alumnos.length} alumno(s) precargados en memoria.`
+      : `${alumnos.length} alumno(s) precargados en memoria para respuesta instantánea.`;
+    pintarRecientesPortal();
+  }
+
+  function pintarRecientesPortal() {
+    const caja = $('#portalScanRecientes');
+    const vacio = $('#portalScanRecientesVacio');
+    const lista = acadState.escaneosSesion;
+    $('#portalScanContador').textContent = `${lista.length} registro${lista.length === 1 ? '' : 's'}`;
+    vacio.hidden = lista.length > 0;
+    if (!lista.length) {
+      caja.innerHTML = '';
+      return;
+    }
+    caja.innerHTML = lista
+      .slice(0, 10)
+      .map(
+        (r) => `
+      <div class="flex items-center justify-between gap-2 rounded-xl border border-slate-200 p-2.5 dark:border-slate-800">
+        <div class="min-w-0">
+          <p class="truncate text-sm font-semibold text-slate-800 dark:text-slate-100">${esc(r.nombre)}</p>
+          <p class="text-xs text-slate-500 dark:text-slate-400">${esc(r.grado)} · ${esc(r.hora)}</p>
+        </div>
+        <div class="flex shrink-0 flex-col items-end gap-1">
+          ${badgeAsistenciaEstHTML(r.estado)}
+          ${r.vigenciaHtml || ''}
+        </div>
+      </div>`
+      )
+      .join('');
+  }
+
+  function mostrarTarjetaAlumno({ est, estadoReg, tipoTarjeta, mensajePie }) {
+    const caja = $('#portalScanResultado');
+    const borde =
+      tipoTarjeta === 'caducado' || tipoTarjeta === 'error'
+        ? 'border-rose-500 bg-rose-50 dark:bg-rose-950/90'
+        : tipoTarjeta === 'gracia' || tipoTarjeta === 'duplicado'
+        ? 'border-amber-400 bg-amber-50 dark:bg-amber-950/90'
+        : 'border-emerald-500 bg-white/95 dark:bg-slate-900/95';
+
+    caja.className = `absolute inset-x-3 bottom-3 z-20 animate-pop rounded-2xl border-2 ${borde} p-4 shadow-2xl`;
+    caja.classList.remove('hidden');
+    caja.innerHTML = `
+      <div class="space-y-1.5">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <span class="font-mono text-xs font-bold text-slate-500 dark:text-slate-400">${esc(est.numero_matricula || '')} · ${esc(est.qr_token || '')}</span>
+          ${badgeVigenciaHTML(est)}
+        </div>
+        <p class="text-lg font-extrabold text-slate-900 dark:text-white">${esc(est.nombre_completo)}</p>
+        <p class="text-sm font-semibold text-slate-600 dark:text-slate-300">
+          ${esc(est.nivel || '')} · ${esc(est.grado || '—')}
+          ${est.modulo_nombre ? ` · ${esc(est.modulo_nombre)}` : ''}
+        </p>
+        <p class="text-xs font-medium text-slate-500 dark:text-slate-400">
+          Comienzo: <strong>${est.fecha_comienzo ? fechaCorta(est.fecha_comienzo) : '—'}</strong> ·
+          Finalización: <strong>${est.fecha_finalizacion ? fechaCorta(est.fecha_finalizacion) : '—'}</strong>
+        </p>
+        <div class="flex flex-wrap items-center gap-2 pt-1">
+          ${estadoReg ? badgeAsistenciaEstHTML(estadoReg) : ''}
+          <span class="text-xs font-semibold ${
+            tipoTarjeta === 'caducado' || tipoTarjeta === 'error'
+              ? 'text-rose-700 dark:text-rose-300'
+              : tipoTarjeta === 'gracia' || tipoTarjeta === 'duplicado'
+              ? 'text-amber-700 dark:text-amber-300'
+              : 'text-emerald-700 dark:text-emerald-300'
+          }">${esc(mensajePie)}</span>
+        </div>
+      </div>`;
+
+    clearTimeout(mostrarTarjetaAlumno._t);
+    mostrarTarjetaAlumno._t = setTimeout(() => {
+      caja.classList.add('hidden');
+    }, 5200);
+  }
+
+  function abrirConfirmacionAsistenciaEst({ est, estadoInicial = 'PRESENTE', esEscaneo = true, onConfirm }) {
+    const modal = $('#modalConfirmarAsistenciaEst');
+    if (!modal) return;
+
+    $('#confEstCodigo').textContent = `${est.numero_matricula || ''} · ${est.qr_token || ''}`;
+    $('#confEstVigencia').innerHTML = badgeVigenciaHTML(est);
+    $('#confEstNombre').textContent = est.nombre_completo || 'Estudiante';
+    $('#confEstGrado').textContent = `${est.nivel || ''} · ${est.grado || '—'}`;
+    $('#confEstBloque').textContent = est.modulo_nombre
+      ? `${est.modulo_nombre}${est.horario_texto ? ' · ' + est.horario_texto : ''}`
+      : '';
+    $('#confEstFechas').textContent = est.fecha_comienzo && est.fecha_finalizacion
+      ? `Vigencia: ${fechaCorta(est.fecha_comienzo)} al ${fechaCorta(est.fecha_finalizacion)}`
+      : '';
+
+    const avisoGracia = $('#confEstAvisoGracia');
+    if (est.estado_vigencia === 'GRACIA') {
+      avisoGracia.textContent = `Periodo de gracia: quedan ${est.dias_gracia_restantes ?? 0} día(s) antes de la baja del QR. Avisar a Dirección.`;
+      avisoGracia.classList.remove('hidden');
+    } else {
+      avisoGracia.classList.add('hidden');
+      avisoGracia.textContent = '';
+    }
+
+    const selEstado = $('#confEstEstado');
+    // En escaneo QR solo permitimos PRESENTE o TARDANZA; en registro manual también FALTA.
+    const optFalta = selEstado.querySelector('option[value="FALTA"]');
+    if (optFalta) optFalta.hidden = esEscaneo;
+    selEstado.value = estadoInicial || 'PRESENTE';
+
+    const btnOk = $('#btnConfirmarAsistEst');
+    btnOk.onclick = async () => {
+      const estadoElegido = selEstado.value || estadoInicial;
+      cerrarModal('modalConfirmarAsistenciaEst');
+      await onConfirm(estadoElegido);
+    };
+
+    abrirModal('modalConfirmarAsistenciaEst');
+  }
+
+  async function registrarEscaneoConfirmado(est, modo) {
+    const esGracia = est.estado_vigencia === 'GRACIA';
+    const avisoLocal = esGracia
+      ? `Vencido en periodo de gracia (${est.dias_gracia_restantes}d restantes). Avisar a Dirección. Guardando...`
+      : 'Registrando asistencia en segundo plano...';
+
+    beep(true);
+    mostrarTarjetaAlumno({
+      est,
+      estadoReg: modo,
+      tipoTarjeta: esGracia ? 'gracia' : 'ok',
+      mensajePie: avisoLocal,
+    });
+    acadState.escaneadosHoy.set(est.qr_token, { estado: modo });
+
+    try {
+      const res = await api('/api/portal/asistencias/escaneo', {
+        method: 'POST',
+        body: {
+          qr_token: est.qr_token,
+          estado: modo,
+          asignacion_id: acadState.portalBloqueId ? Number(acadState.portalBloqueId) : null,
+        },
+      });
+      const a = res.asistencia;
+      acadState.escaneadosHoy.set(est.qr_token, a);
+      mostrarTarjetaAlumno({
+        est: res.estudiante,
+        estadoReg: a.estado,
+        tipoTarjeta: res.aviso ? 'gracia' : 'ok',
+        mensajePie: res.aviso || 'Asistencia confirmada correctamente.',
+      });
+      acadState.escaneosSesion.unshift({
+        nombre: res.estudiante.nombre_completo,
+        grado: res.estudiante.grado,
+        hora: a.hora_escaneo ? hhmmss(a.hora_escaneo) : hhmmss(new Date().toISOString()),
+        estado: a.estado,
+        vigenciaHtml: badgeVigenciaHTML(res.estudiante),
+      });
+      pintarRecientesPortal();
+    } catch (err) {
+      if (err.status !== 409) {
+        acadState.escaneadosHoy.delete(est.qr_token);
+      }
+      beep(false);
+      mostrarTarjetaAlumno({
+        est,
+        estadoReg: null,
+        tipoTarjeta: err.status === 409 ? 'duplicado' : 'caducado',
+        mensajePie: err.message,
+      });
+      toast(err.message, err.status === 409 ? 'warn' : 'error');
+    }
+  }
+
+  async function procesarEscaneoAlumno(texto) {
+    const modalConf = $('#modalConfirmarAsistenciaEst');
+    if (modalConf && !modalConf.classList.contains('hidden')) return;
+
+    const token = extraerTokenEstudiante(texto);
+    if (!token) return;
+
+    const ahoraMs = Date.now();
+    if (procesarEscaneoAlumno._ultimo === token && ahoraMs - (procesarEscaneoAlumno._t || 0) < 2500) return;
+    procesarEscaneoAlumno._ultimo = token;
+    procesarEscaneoAlumno._t = ahoraMs;
+
+    const est = acadState.scannerAlumnos.find((x) => x.qr_token.toUpperCase() === token);
+    if (!est) {
+      beep(false);
+      mostrarTarjetaAlumno({
+        est: {
+          nombre_completo: 'Estudiante no asignado a este bloque o QR inválido',
+          grado: 'Verifica el bloque seleccionado o con Dirección',
+          qr_token: token,
+          estado_vigencia: 'CADUCADO',
+          permite_escaneo: false,
+        },
+        estadoReg: null,
+        tipoTarjeta: 'error',
+        mensajePie: 'El código escaneado no pertenece a los alumnos de este bloque.',
+      });
+      return;
+    }
+
+    if (!est.permite_escaneo || est.estado_vigencia === 'CADUCADO') {
+      beep(false);
+      mostrarTarjetaAlumno({
+        est,
+        estadoReg: null,
+        tipoTarjeta: 'caducado',
+        mensajePie: 'QR CADUCADO / INACTIVO: superó los 30 días de gracia. Registro bloqueado.',
+      });
+      toast(`QR CADUCADO: ${est.nombre_completo}`, 'error');
+      return;
+    }
+
+    if (acadState.escaneadosHoy.has(est.qr_token)) {
+      const previo = acadState.escaneadosHoy.get(est.qr_token);
+      beep(false);
+      mostrarTarjetaAlumno({
+        est,
+        estadoReg: previo.estado,
+        tipoTarjeta: 'duplicado',
+        mensajePie: `Ya registró ${previo.estado} hoy en este bloque.`,
+      });
+      return;
+    }
+
+    abrirConfirmacionAsistenciaEst({
+      est,
+      estadoInicial: acadState.modoEscaneo,
+      esEscaneo: true,
+      onConfirm: (estadoElegido) => registrarEscaneoConfirmado(est, estadoElegido),
+    });
+  }
+
+  const PortalScanner = {
+    modo: null,
+    stream: null,
+    video: null,
+    detector: null,
+    html5: null,
+    raf: null,
+    ultimoFrame: 0,
+    intervalo: 66,
+
+    async iniciar() {
+      if (acadState.escaneando) return;
+      const viewport = $('#portalScanViewport');
+      $('#portalScanPlaceholder').hidden = true;
+      audioCtx();
+
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        toast('Este navegador no permite acceder a la cámara. Usa HTTPS o localhost.', 'error');
+        $('#portalScanPlaceholder').hidden = false;
+        return;
+      }
+
+      if ('BarcodeDetector' in window) {
+        try {
+          const soportados = await window.BarcodeDetector.getSupportedFormats();
+          if (soportados.includes('qr_code')) {
+            this.detector = new window.BarcodeDetector({ formats: ['qr_code'] });
+            this.stream = await navigator.mediaDevices.getUserMedia({
+              video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
+              audio: false,
+            });
+            viewport.innerHTML = '';
+            const video = document.createElement('video');
+            video.setAttribute('playsinline', 'true');
+            video.setAttribute('muted', 'true');
+            video.autoplay = true;
+            video.className = 'h-full w-full object-cover';
+            viewport.appendChild(video);
+            video.srcObject = this.stream;
+            await video.play();
+            this.video = video;
+            this.modo = 'nativo';
+            this.loopNativo();
+            this.activarUI(true, 'Escaneando (nativo)');
+            return;
+          }
+        } catch (_) {
+          this.limpiarStream();
+        }
+      }
+
+      try {
+        if (typeof Html5Qrcode === 'undefined') {
+          throw new Error('La librería del escáner no está disponible.');
+        }
+        viewport.innerHTML = '';
+        const cont = document.createElement('div');
+        cont.id = 'portal-qr-reader';
+        cont.className = 'h-full w-full';
+        viewport.appendChild(cont);
+        this.html5 = new Html5Qrcode('portal-qr-reader', {
+          verbose: false,
+          experimentalFeatures: { useBarCodeDetectorIfSupported: true },
+        });
+        await this.html5.start(
+          { facingMode: 'environment' },
+          { fps: 15, qrbox: { width: 250, height: 250 }, aspectRatio: 1.0 },
+          (texto) => procesarEscaneoAlumno(texto),
+          () => {}
+        );
+        this.modo = 'html5';
+        this.activarUI(true, 'Escaneando');
+      } catch (e) {
+        this.modo = null;
+        $('#portalScanPlaceholder').hidden = false;
+        viewport.innerHTML = '';
+        this.activarUI(false, 'Detenido');
+        toast('No se pudo iniciar la cámara: ' + (e.message || e), 'error');
+      }
+    },
+
+    loopNativo() {
+      const paso = async (ts) => {
+        if (this.modo !== 'nativo') return;
+        this.raf = requestAnimationFrame(paso);
+        if (ts - this.ultimoFrame < this.intervalo) return;
+        this.ultimoFrame = ts;
+        try {
+          const codigos = await this.detector.detect(this.video);
+          if (codigos && codigos.length) {
+            const valor = codigos[0].rawValue || '';
+            if (valor) procesarEscaneoAlumno(valor);
+          }
+        } catch (_) {}
+      };
+      this.raf = requestAnimationFrame(paso);
+    },
+
+    async detener() {
+      if (!acadState.escaneando) return;
+      if (this.raf) {
+        cancelAnimationFrame(this.raf);
+        this.raf = null;
+      }
+      if (this.html5) {
+        try {
+          await this.html5.stop();
+          await this.html5.clear();
+        } catch (_) {}
+        this.html5 = null;
+      }
+      this.limpiarStream();
+      this.modo = null;
+      this.activarUI(false, 'Detenido');
+    },
+
+    limpiarStream() {
+      if (this.stream) {
+        this.stream.getTracks().forEach((t) => t.stop());
+        this.stream = null;
+      }
+      if (this.video) {
+        this.video.srcObject = null;
+        this.video = null;
+      }
+      const viewport = $('#portalScanViewport');
+      if (viewport) viewport.innerHTML = '';
+    },
+
+    activarUI(activo, etiqueta) {
+      acadState.escaneando = activo;
+      const badge = $('#portalScanEstado');
+      if (badge) {
+        badge.textContent = etiqueta;
+        badge.className = activo ? 'badge-puntual' : 'badge-neutral';
+      }
+      if ($('#portalScanStart')) $('#portalScanStart').disabled = activo;
+      if ($('#portalScanStop')) $('#portalScanStop').disabled = !activo;
+      if ($('#portalScanPlaceholder')) $('#portalScanPlaceholder').hidden = activo;
+    },
+  };
+
+  /* ------------------------------------------------------------------ */
+  /* PORTAL DOCENTE: Exámenes y Calificaciones                           */
+  /* ------------------------------------------------------------------ */
+  async function cargarPortalExamenes() {
+    await cargarBloquesPortal();
+    const bp = bloqueParam();
+    const examenes = await api(`/api/portal/examenes${bp ? '?' + bp : ''}`);
+    acadState.examenes = examenes;
+    const cont = $('#portalListaExamenes');
+    $('#portalExamenesVacio').hidden = examenes.length > 0;
+    cont.innerHTML = examenes
+      .map(
+        (ex) => `
+      <div class="card card-hover p-4">
+        <div class="flex items-start justify-between gap-2">
+          <div class="min-w-0">
+            <p class="truncate text-base font-bold text-slate-900 dark:text-white">${esc(ex.titulo)}</p>
+            <p class="text-xs font-medium text-slate-500 dark:text-slate-400">Fecha: ${fechaCorta(ex.fecha_evaluacion)}</p>
+            ${ex.modulo_nombre ? `<p class="text-[11px] font-semibold text-emerald-600 dark:text-emerald-400">${esc(ex.modulo_nombre)} · ${esc(ex.horario_texto)}</p>` : ''}
+          </div>
+          <span class="badge-neutral">${ex.total_calificados} notas</span>
+        </div>
+        ${ex.descripcion ? `<p class="mt-2 line-clamp-2 text-xs text-slate-600 dark:text-slate-300">${esc(ex.descripcion)}</p>` : ''}
+        ${
+          ex.archivo_url
+            ? `<a href="${esc(ex.archivo_url)}" target="_blank" rel="noopener" class="mt-2 inline-block text-xs font-semibold text-emerald-600 hover:underline dark:text-emerald-400">Ver material adjunto</a>`
+            : ''
+        }
+        <div class="mt-3 flex flex-wrap gap-2 border-t border-slate-100 pt-3 dark:border-slate-800">
+          <button type="button" class="btn-primary flex-1 !py-2 text-xs" data-calificar-ex="${ex.id}">Calificar</button>
+          <button type="button" class="btn-soft !px-3 !py-2 text-xs" data-editar-ex="${ex.id}">Editar</button>
+          <button type="button" class="btn-soft !px-3 !py-2 text-xs !text-rose-600" data-borrar-ex="${ex.id}">Eliminar</button>
+        </div>
+      </div>`
+      )
+      .join('');
+
+    $$('[data-calificar-ex]', cont).forEach((btn) => {
+      btn.addEventListener('click', () => abrirNotasExamen(Number(btn.dataset.calificarEx)));
+    });
+    $$('[data-editar-ex]', cont).forEach((btn) => {
+      btn.addEventListener('click', () => abrirFormExamen(Number(btn.dataset.editarEx)));
+    });
+    $$('[data-borrar-ex]', cont).forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        if (!confirm('¿Eliminar este examen y todas sus calificaciones?')) return;
+        try {
+          await api(`/api/portal/examenes/${btn.dataset.borrarEx}`, { method: 'DELETE' });
+          toast('Examen eliminado.', 'ok');
+          cargarPortalExamenes();
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      });
+    });
+  }
+
+  function abrirFormExamen(id = null) {
+    const form = $('#formExamen');
+    form.reset();
+    $('#exId').value = id || '';
+    if (id) {
+      const ex = acadState.examenes.find((x) => x.id === id);
+      if (ex) {
+        $('#modalExamenTitulo').textContent = 'Editar examen';
+        $('#exTitulo').value = ex.titulo;
+        $('#exFecha').value = ex.fecha_evaluacion;
+        $('#exDescripcion').value = ex.descripcion || '';
+        $('#exUrl').value = ex.archivo_url || '';
+      }
+    } else {
+      $('#modalExamenTitulo').textContent = 'Nuevo examen';
+      $('#exFecha').value = hoyISO();
+    }
+    abrirModal('modalExamen');
+  }
+
+  async function abrirNotasExamen(examenId) {
+    const ex = acadState.examenes.find((x) => x.id === examenId);
+    const notas = await api(`/api/portal/examenes/${examenId}/notas`);
+    $('#notasExId').value = examenId;
+    $('#notasExTitulo').textContent = ex ? ex.titulo : 'Calificaciones';
+    $('#notasExSub').textContent = ex ? `Evaluación del ${fechaCorta(ex.fecha_evaluacion)}` : '';
+
+    const tbody = $('#notasTablaBody');
+    tbody.innerHTML = notas.length
+      ? notas
+          .map(
+            (n) => `
+          <tr>
+            <td class="td font-mono text-xs font-semibold">${esc(n.numero_matricula)}</td>
+            <td class="td font-semibold">${esc(n.estudiante_nombre)}</td>
+            <td class="td text-xs">${esc(n.estudiante_grado)}</td>
+            <td class="td text-right">
+              <input type="number" step="0.01" min="0" max="100"
+                     class="input !py-1.5 text-right font-mono"
+                     data-nota-est="${n.estudiante_id}"
+                     value="${n.nota !== null && n.nota !== undefined ? Number(n.nota).toFixed(2) : ''}"
+                     placeholder="—" />
+            </td>
+          </tr>`
+          )
+          .join('')
+      : '<tr><td colspan="4" class="py-6 text-center text-sm text-slate-400">No tienes alumnos asignados en este bloque.</td></tr>';
+
+    abrirModal('modalNotasExamen');
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Enlazado de eventos                                                 */
+  /* ------------------------------------------------------------------ */
+  function enlazar() {
+    // Tabs de programa (Estudiantes vs Vacantes)
+    if ($('#btnTabProgEstudiantes')) {
+      $('#btnTabProgEstudiantes').addEventListener('click', () => cambiarSubtabPrograma('estudiantes'));
+    }
+    if ($('#btnTabProgVacantes')) {
+      $('#btnTabProgVacantes').addEventListener('click', () => cambiarSubtabPrograma('vacantes'));
+    }
+
+    // Vacantes, Horarios, Módulos y Asignaciones
+    if ($('#btnNuevoHorario')) $('#btnNuevoHorario').addEventListener('click', () => abrirFormHorario(null));
+    if ($('#btnNuevoModulo')) $('#btnNuevoModulo').addEventListener('click', () => abrirFormModulo(null));
+    if ($('#btnNuevaAsignacion')) $('#btnNuevaAsignacion').addEventListener('click', () => abrirFormAsignacion(null));
+    ['#vacFiltroNivel', '#vacFiltroDocente'].forEach((sel) => {
+      if ($(sel)) $(sel).addEventListener('change', () => cargarVacantes());
+    });
+
+    if ($('#formHorario')) {
+      $('#formHorario').addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const id = $('#horId').value;
+        const payload = {
+          nombre: $('#horNombre').value.trim(),
+          hora_inicio: `${valorHora('#horInicio')}:00`,
+          hora_fin: `${valorHora('#horFin')}:00`,
+          requiere_acta_recojo: $('#horRequiereActa') ? $('#horRequiereActa').checked : false,
+          activo: $('#horActivo').checked,
+        };
+        try {
+          if (id) await api(`/api/horarios/${id}`, { method: 'PUT', body: payload });
+          else await api('/api/horarios', { method: 'POST', body: payload });
+          toast('Horario guardado.', 'ok');
+          cerrarModal('modalHorario');
+          cargarVacantes();
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      });
+    }
+
+    if ($('#modPrograma')) {
+      $('#modPrograma').addEventListener('change', sincronizarProgramaModulo);
+    }
+    if ($('#formModulo')) {
+      $('#formModulo').addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const id = $('#modId').value;
+        const programa = $('#modPrograma') ? $('#modPrograma').value : acadState.programaActivo;
+        const payload = {
+          programa,
+          nombre: $('#modNombre').value.trim(),
+          nivel: programa === 'NEUROKIDS' ? 'PRIMARIA' : $('#modNivel').value,
+          descripcion: $('#modDesc').value.trim(),
+          activo: $('#modActivo').checked,
+        };
+        try {
+          if (id) await api(`/api/modulos/${id}`, { method: 'PUT', body: payload });
+          else await api('/api/modulos', { method: 'POST', body: payload });
+          toast('Módulo guardado.', 'ok');
+          cerrarModal('modalModulo');
+          cargarVacantes();
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      });
+    }
+
+    if ($('#formAsignacion')) {
+      $('#formAsignacion').addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const id = $('#asigId').value;
+        const payload = {
+          docente_id: Number($('#asigDocente').value),
+          modulo_id: Number($('#asigModulo').value),
+          horario_id: Number($('#asigHorario').value),
+          capacidad_maxima: Number($('#asigCapacidad').value || 20),
+          activo: $('#asigActivo').checked,
+        };
+        try {
+          if (id) await api(`/api/asignaciones/${id}`, { method: 'PUT', body: payload });
+          else await api('/api/asignaciones', { method: 'POST', body: payload });
+          toast('Asignación guardada.', 'ok');
+          cerrarModal('modalAsignacion');
+          cargarVacantes();
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      });
+    }
+
+    // Dirección: Estudiantes (con programa, cascada Nivel -> Grado, acta 15 min y control de vacantes)
+    if ($('#estPrograma')) {
+      $('#estPrograma').addEventListener('change', () => {
+        const programa = $('#estPrograma').value;
+        sincronizarProgramaEstudiante(programa);
+        const nivel = $('#estNivel').value;
+        const orig = $('#estAsignacion').dataset.originalId || null;
+        llenarSelectAsignacionesMatricula(nivel, orig, programa).then(() => {
+          actualizarCheckActaPorAsignacion(false);
+        });
+      });
+    }
+    if ($('#estNivel')) {
+      $('#estNivel').addEventListener('change', () => {
+        const nivel = $('#estNivel').value;
+        const programa = $('#estPrograma') ? $('#estPrograma').value : acadState.programaActivo;
+        poblarGradosCascada(nivel);
+        const orig = $('#estAsignacion').dataset.originalId || null;
+        llenarSelectAsignacionesMatricula(nivel, orig, programa).then(() => {
+          if (!$('#estId').value) actualizarCheckActaPorAsignacion(false);
+        });
+      });
+    }
+    if ($('#estAsignacion')) {
+      $('#estAsignacion').addEventListener('change', () => {
+        verificarVacanteSeleccionada($('#estAsignacion').dataset.originalId || null);
+        actualizarCheckActaPorAsignacion(false);
+      });
+    }
+    if ($('#btnNuevoEstudiante')) {
+      $('#btnNuevoEstudiante').addEventListener('click', () => abrirFormEstudiante(null));
+    }
+    if ($('#estBuscar')) {
+      $('#estBuscar').addEventListener('input', debounce(() => cargarEstudiantes(), 300));
+    }
+    ['#estFiltroNivel', '#estFiltroDocente', '#estFiltroVigencia'].forEach((sel) => {
+      if ($(sel)) $(sel).addEventListener('change', () => cargarEstudiantes());
+    });
+    if ($('#btnExportarEstudiantes')) {
+      $('#btnExportarEstudiantes').addEventListener('click', () => {
+        const params = new URLSearchParams();
+        params.set('programa', acadState.programaActivo);
+        if ($('#estFiltroDocente').value) params.set('docente_id', $('#estFiltroDocente').value);
+        if ($('#estFiltroVigencia').value) params.set('vigencia', $('#estFiltroVigencia').value);
+        descargarBlob(
+          `/api/estudiantes/export?${params.toString()}`,
+          `estudiantes_${acadState.programaActivo.toLowerCase()}_${hoyISO()}.xlsx`,
+          'Excel de estudiantes generado.'
+        ).catch((e) => toast(e.message, 'error'));
+      });
+    }
+    if ($('#btnImportarEstudiantes') && $('#inputImportEstudiantes')) {
+      $('#btnImportarEstudiantes').addEventListener('click', () => $('#inputImportEstudiantes').click());
+      $('#inputImportEstudiantes').addEventListener('change', async (ev) => {
+        const file = ev.target.files[0];
+        if (!file) return;
+        const fd = new FormData();
+        fd.append('archivo', file);
+        try {
+          const res = await api('/api/estudiantes/import', { method: 'POST', form: fd });
+          toast(res.mensaje || 'Importación completada.', 'ok');
+          if (res.errores && res.errores.length) {
+            toast(`Avisos: ${res.errores.slice(0, 3).join(' | ')}`, 'warn', 6000);
+          }
+          cargarEstudiantes();
+        } catch (err) {
+          toast(err.message, 'error');
+        } finally {
+          ev.target.value = '';
+        }
+      });
+    }
+
+    if ($('#formEstudiante')) {
+      $('#formEstudiante').addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const id = $('#estId').value;
+        const programa = $('#estPrograma') ? $('#estPrograma').value : acadState.programaActivo;
+        const asigVal = $('#estAsignacion').value;
+        const origId = $('#estAsignacion').dataset.originalId || '';
+        const asigObj = acadState.asignaciones.find((a) => String(a.id) === String(asigVal));
+        if (asigObj && asigObj.vacantes_disponibles <= 0 && String(asigVal) !== String(origId)) {
+          toast('No quedan vacantes disponibles en este módulo y horario', 'error');
+          return;
+        }
+        const edadVal = $('#estEdad').value;
+        const matVal = $('#estMatricula').value.trim().toUpperCase();
+        const payload = {
+          numero_matricula: matVal || null,
+          programa,
+          nombres: $('#estNombres').value.trim(),
+          apellidos: $('#estApellidos').value.trim(),
+          nivel: programa === 'NEUROKIDS' ? 'PRIMARIA' : $('#estNivel').value,
+          grado: $('#estGrado').value,
+          edad: edadVal ? Number(edadVal) : null,
+          adelanto: Number($('#estAdelanto').value || 0),
+          saldo: Number($('#estSaldo').value || 0),
+          apoderado_nombre: $('#estApoderado').value.trim(),
+          apoderado_telefono: $('#estApoderadoTel').value.trim(),
+          fecha_comienzo: $('#estFechaInicio').value,
+          fecha_finalizacion: $('#estFechaFin').value,
+          asignacion_id: asigVal ? Number(asigVal) : null,
+          genera_acta_recojo: $('#estGeneraActa') ? $('#estGeneraActa').checked : false,
+        };
+        try {
+          if (id) {
+            await api(`/api/estudiantes/${id}`, { method: 'PUT', body: payload });
+            toast('Matrícula actualizada.', 'ok');
+          } else {
+            await api('/api/estudiantes', { method: 'POST', body: payload });
+            toast('Estudiante matriculado correctamente.', 'ok');
+          }
+          cerrarModal('modalEstudiante');
+          if (acadState.subtabPrograma === 'vacantes') await cargarVacantes();
+          else await cargarEstudiantes();
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      });
+    }
+
+    // Dirección: Reportes Académicos
+    ['#repAcadPrograma', '#repAcadDesde', '#repAcadHasta', '#repAcadDocente'].forEach((sel) => {
+      if ($(sel)) $(sel).addEventListener('change', () => cargarReportesAcademicos());
+    });
+    if ($('#btnExportarRepAcad')) {
+      $('#btnExportarRepAcad').addEventListener('click', () => {
+        const params = new URLSearchParams({
+          desde: $('#repAcadDesde').value || hoyISO(),
+          hasta: $('#repAcadHasta').value || hoyISO(),
+        });
+        if ($('#repAcadPrograma') && $('#repAcadPrograma').value) {
+          params.set('programa', $('#repAcadPrograma').value);
+        }
+        if ($('#repAcadDocente').value) params.set('docente_id', $('#repAcadDocente').value);
+        descargarBlob(
+          `/api/academico/reportes/export?${params.toString()}`,
+          `reporte_academico_${hoyISO()}.xlsx`,
+          'Reporte académico descargado.'
+        ).catch((e) => toast(e.message, 'error'));
+      });
+    }
+
+    // Portal Docente: Selector de bloque
+    if ($('#portalBloqueSelect')) {
+      $('#portalBloqueSelect').addEventListener('change', () => {
+        acadState.portalBloqueId = $('#portalBloqueSelect').value;
+        if (state.vista === 'portal-alumnos') cargarPortalAlumnos();
+        else if (state.vista === 'portal-escanear') cargarPortalEscaner();
+        else if (state.vista === 'portal-examenes') cargarPortalExamenes();
+      });
+    }
+
+    if ($('#portalBuscarAlumno')) {
+      $('#portalBuscarAlumno').addEventListener('input', debounce(() => cargarPortalAlumnos(), 300));
+    }
+    const exportarGrupo = () => {
+      const bp = bloqueParam();
+      return descargarBlob(
+        `/api/portal/export${bp ? '?' + bp : ''}`,
+        `mi_grupo_${hoyISO()}.xlsx`,
+        'Excel del grupo descargado.'
+      ).catch((e) => toast(e.message, 'error'));
+    };
+    if ($('#btnPortalExportar')) $('#btnPortalExportar').addEventListener('click', exportarGrupo);
+    if ($('#btnPortalExportarNotas')) $('#btnPortalExportarNotas').addEventListener('click', exportarGrupo);
+
+    if ($('#modoPresente') && $('#modoTardanza')) {
+      $('#modoPresente').addEventListener('click', () => {
+        acadState.modoEscaneo = 'PRESENTE';
+        $('#modoPresente').className = 'btn-primary !py-2 text-xs';
+        $('#modoTardanza').className = 'btn-soft !py-2 text-xs';
+      });
+      $('#modoTardanza').addEventListener('click', () => {
+        acadState.modoEscaneo = 'TARDANZA';
+        $('#modoTardanza').className = 'btn-primary !py-2 text-xs';
+        $('#modoPresente').className = 'btn-soft !py-2 text-xs';
+      });
+    }
+
+    if ($('#portalScanStart')) $('#portalScanStart').addEventListener('click', () => PortalScanner.iniciar());
+    if ($('#portalScanStop')) $('#portalScanStop').addEventListener('click', () => PortalScanner.detener());
+    if ($('#btnPortalLimpiarRecientes')) {
+      $('#btnPortalLimpiarRecientes').addEventListener('click', () => {
+        acadState.escaneosSesion = [];
+        pintarRecientesPortal();
+      });
+    }
+    if ($('#btnPortalManual')) {
+      $('#btnPortalManual').addEventListener('click', () => {
+        const val = $('#portalScanManual').value.trim();
+        if (!val) return;
+        procesarEscaneoAlumno(val);
+        $('#portalScanManual').value = '';
+      });
+    }
+    if ($('#portalScanManual')) {
+      $('#portalScanManual').addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter') {
+          ev.preventDefault();
+          $('#btnPortalManual').click();
+        }
+      });
+    }
+
+    if ($('#btnNuevoExamen')) {
+      $('#btnNuevoExamen').addEventListener('click', () => abrirFormExamen(null));
+    }
+    if ($('#formExamen')) {
+      $('#formExamen').addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const id = $('#exId').value;
+        const payload = {
+          titulo: $('#exTitulo').value.trim(),
+          fecha_evaluacion: $('#exFecha').value,
+          descripcion: $('#exDescripcion').value.trim(),
+          archivo_url: $('#exUrl').value.trim(),
+          asignacion_id: acadState.portalBloqueId ? Number(acadState.portalBloqueId) : null,
+        };
+        const archivo = $('#exArchivo').files[0];
+        try {
+          let exId = id;
+          if (id) {
+            await api(`/api/portal/examenes/${id}`, { method: 'PUT', body: payload });
+          } else {
+            const creado = await api('/api/portal/examenes', { method: 'POST', body: payload });
+            exId = creado.id;
+          }
+          if (archivo) {
+            const fd = new FormData();
+            fd.append('archivo', archivo);
+            await api(`/api/portal/examenes/${exId}/archivo`, { method: 'POST', form: fd });
+          }
+          toast(id ? 'Examen actualizado.' : 'Examen creado.', 'ok');
+          cerrarModal('modalExamen');
+          cargarPortalExamenes();
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      });
+    }
+
+    if ($('#formNotasExamen')) {
+      $('#formNotasExamen').addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const examenId = $('#notasExId').value;
+        const notas = [];
+        $$('[data-nota-est]', $('#notasTablaBody')).forEach((inp) => {
+          const val = String(inp.value || '').trim();
+          if (val !== '') {
+            notas.push({
+              estudiante_id: Number(inp.dataset.notaEst),
+              nota: Number(val),
+            });
+          }
+        });
+        if (!notas.length) {
+          toast('Ingresa al menos una calificación para guardar.', 'warn');
+          return;
+        }
+        try {
+          const res = await api(`/api/portal/examenes/${examenId}/notas`, {
+            method: 'PUT',
+            body: { notas },
+          });
+          toast(res.mensaje || 'Notas guardadas.', 'ok');
+          cerrarModal('modalNotasExamen');
+          cargarPortalExamenes();
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      });
+    }
+
+    if ($('#formObservacion')) {
+      $('#formObservacion').addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const estId = $('#obsEstudianteId').value;
+        if (!estId) return;
+        try {
+          await api(`/api/portal/alumnos/${estId}/observaciones`, {
+            method: 'POST',
+            body: {
+              fecha: $('#obsFecha').value,
+              comentario: $('#obsComentario').value.trim(),
+            },
+          });
+          toast('Observación registrada.', 'ok');
+          await abrirDetalleAlumno(Number(estId));
+          cargarPortalAlumnos();
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      });
+    }
+  }
+
+  window.Academico = {
+    enlazar,
+    getPrograma: () => acadState.programaActivo,
+    detenerEscaner: () => PortalScanner.detener(),
+    alCerrarConfirmacion: () => {
+      procesarEscaneoAlumno._ultimo = null;
+      procesarEscaneoAlumno._t = 0;
+    },
+    enrutar: async (destino) => {
+      if (destino === 'matematicas') {
+        acadState.programaActivo = 'MATEMATICAS';
+        await cambiarSubtabPrograma(acadState.subtabPrograma || 'estudiantes');
+      } else if (destino === 'neurokids') {
+        acadState.programaActivo = 'NEUROKIDS';
+        await cambiarSubtabPrograma(acadState.subtabPrograma || 'estudiantes');
+      } else if (destino === 'vacantes') {
+        await cambiarSubtabPrograma('vacantes');
+      } else if (destino === 'estudiantes') {
+        await cambiarSubtabPrograma('estudiantes');
+      } else if (destino === 'reportes-academicos') await cargarReportesAcademicos();
+      else if (destino === 'portal-alumnos') await cargarPortalAlumnos();
+      else if (destino === 'portal-escanear') await cargarPortalEscaner();
+      else if (destino === 'portal-examenes') await cargarPortalExamenes();
+    },
+  };
+})();

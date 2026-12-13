@@ -13,7 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .database import get_db
-from .models import ROL_DIRECTORA, Usuario
+from .models import ROL_ADMIN, ROL_DIRECTORA, ROL_DOCENTE, Docente, Usuario
 
 JWT_SECRET = os.getenv("JWT_SECRET", "clave-secreta-cambiar-en-produccion")
 JWT_ALGO = "HS256"
@@ -40,12 +40,14 @@ def verify_password(password: str, password_hash: str) -> bool:
         return False
 
 
-def crear_token(usuario: Usuario) -> str:
+def crear_token(sujeto: Usuario | Docente) -> str:
+    rol = getattr(sujeto, "rol", ROL_ADMIN)
     payload = {
-        "sub": str(usuario.id),
-        "email": usuario.email,
-        "rol": usuario.rol,
-        "nombre": usuario.nombre,
+        "sub": str(sujeto.id),
+        "email": sujeto.email,
+        "rol": rol,
+        "nombre": sujeto.nombre,
+        "docente_id": sujeto.id if rol == ROL_DOCENTE else None,
         "exp": datetime.utcnow() + timedelta(minutes=JWT_MINUTOS),
         "iat": datetime.utcnow(),
     }
@@ -74,7 +76,7 @@ def _token_de_peticion(request: Request) -> Optional[str]:
 
 async def get_usuario_actual(
     request: Request, db: AsyncSession = Depends(get_db)
-) -> Usuario:
+) -> Usuario | Docente:
     token = _token_de_peticion(request)
     if not token:
         raise HTTPException(
@@ -89,6 +91,22 @@ async def get_usuario_actual(
             detail="Tu sesión expiró. Inicia sesión nuevamente.",
             headers={"WWW-Authenticate": "Bearer"},
         )
+    rol = datos.get("rol")
+    if rol == ROL_DOCENTE:
+        docente = await db.get(Docente, int(datos["sub"]))
+        if (
+            docente is None
+            or not docente.activo
+            or not docente.email
+            or not docente.password_hash
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="La cuenta del docente está desactivada o sin acceso.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        return docente
+
     usuario = await db.get(Usuario, int(datos["sub"]))
     if usuario is None or not usuario.activo:
         raise HTTPException(
@@ -101,7 +119,7 @@ async def get_usuario_actual(
 
 async def get_usuario_opcional(
     request: Request, db: AsyncSession = Depends(get_db)
-) -> Optional[Usuario]:
+) -> Optional[Usuario | Docente]:
     """Para páginas públicas que solo decoran con el usuario si existe sesión."""
     try:
         return await get_usuario_actual(request, db)
@@ -109,10 +127,34 @@ async def get_usuario_opcional(
         return None
 
 
-async def requiere_directora(usuario: Usuario = Depends(get_usuario_actual)) -> Usuario:
-    if usuario.rol != ROL_DIRECTORA:
+async def requiere_directora(
+    usuario: Usuario | Docente = Depends(get_usuario_actual),
+) -> Usuario:
+    if usuario.rol != ROL_DIRECTORA or not isinstance(usuario, Usuario):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Esta acción está reservada a la Directora.",
+        )
+    return usuario
+
+
+async def requiere_direccion_o_admin(
+    usuario: Usuario | Docente = Depends(get_usuario_actual),
+) -> Usuario:
+    if usuario.rol not in (ROL_DIRECTORA, ROL_ADMIN) or not isinstance(usuario, Usuario):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Esta acción está reservada a Dirección o Secretaría.",
+        )
+    return usuario
+
+
+async def requiere_docente(
+    usuario: Usuario | Docente = Depends(get_usuario_actual),
+) -> Docente:
+    if usuario.rol != ROL_DOCENTE or not isinstance(usuario, Docente):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Esta sección pertenece al Portal del Docente.",
         )
     return usuario

@@ -40,7 +40,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 from starlette.concurrency import run_in_threadpool
 
-from . import schemas, utils_excel, utils_qr
+from . import academico, schemas, utils_excel, utils_qr
 from . import pagos as pagos_calc
 from .auth import (
     COOKIE_NAME,
@@ -48,16 +48,18 @@ from .auth import (
     crear_token,
     get_usuario_actual,
     hash_password,
+    requiere_direccion_o_admin,
     requiere_directora,
     verify_password,
 )
-from .database import Base, engine, esperar_base_de_datos, get_db
+from .database import Base, SessionLocal, engine, esperar_base_de_datos, get_db
 from .models import (
     ESTADO_PUNTUAL,
     ESTADO_TARDANZA,
     MAX_DOCENTES_ACTIVOS,
     ROL_ADMIN,
     ROL_DIRECTORA,
+    ROL_DOCENTE,
     Asistencia,
     Docente,
     Evento,
@@ -90,6 +92,7 @@ app = FastAPI(
 )
 
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+app.include_router(academico.router)
 templates = Jinja2Templates(directory=str(TEMPLATE_DIR))
 
 
@@ -101,7 +104,7 @@ def _version_assets() -> str:
     Service Worker tenga copias antiguas.
     """
     h = hashlib.md5()
-    for rel in ("js/app.js", "css/tailwind.css", "vendor/html5-qrcode.js"):
+    for rel in ("js/app.js", "js/academico.js", "css/tailwind.css", "vendor/html5-qrcode.js"):
         ruta = STATIC_DIR / rel
         try:
             h.update(ruta.read_bytes())
@@ -210,6 +213,13 @@ async def arrancar() -> None:
         migraciones = (
             "ALTER TABLE docentes "
             "ADD COLUMN IF NOT EXISTS tarifa_por_hora FLOAT NOT NULL DEFAULT 0",
+            "ALTER TABLE docentes "
+            "ADD COLUMN IF NOT EXISTS email VARCHAR(160)",
+            "ALTER TABLE docentes "
+            "ADD COLUMN IF NOT EXISTS password_hash VARCHAR(200)",
+            "ALTER TABLE docentes "
+            "ADD COLUMN IF NOT EXISTS rol VARCHAR(20) NOT NULL DEFAULT 'DOCENTE'",
+            "CREATE UNIQUE INDEX IF NOT EXISTS ix_docentes_email ON docentes (email)",
             "ALTER TABLE asistencias "
             "ADD COLUMN IF NOT EXISTS pagado BOOLEAN NOT NULL DEFAULT FALSE",
             "ALTER TABLE asistencias "
@@ -219,13 +229,73 @@ async def arrancar() -> None:
             "ADD COLUMN IF NOT EXISTS monto_pagado FLOAT",
             "CREATE INDEX IF NOT EXISTS ix_asistencias_pagado ON asistencias (pagado)",
             "CREATE INDEX IF NOT EXISTS ix_asistencias_pago_id ON asistencias (pago_id)",
+            "ALTER TABLE estudiantes "
+            "ADD COLUMN IF NOT EXISTS nivel VARCHAR(20) NOT NULL DEFAULT 'PRIMARIA'",
+            "ALTER TABLE estudiantes "
+            "ADD COLUMN IF NOT EXISTS asignacion_id INTEGER "
+            "REFERENCES asignaciones_docente(id) ON DELETE SET NULL",
+            "CREATE INDEX IF NOT EXISTS ix_estudiantes_asignacion_id ON estudiantes (asignacion_id)",
+            "ALTER TABLE asistencias_estudiantes "
+            "ADD COLUMN IF NOT EXISTS asignacion_id INTEGER "
+            "REFERENCES asignaciones_docente(id) ON DELETE SET NULL",
+            "CREATE INDEX IF NOT EXISTS ix_asistencias_est_asignacion_id ON asistencias_estudiantes (asignacion_id)",
+            "ALTER TABLE asistencias_estudiantes DROP CONSTRAINT IF EXISTS uq_asistencia_estudiante_fecha",
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_asistencia_est_fecha_asig "
+            "ON asistencias_estudiantes (estudiante_id, fecha, COALESCE(asignacion_id, 0))",
+            "ALTER TABLE examenes "
+            "ADD COLUMN IF NOT EXISTS asignacion_id INTEGER "
+            "REFERENCES asignaciones_docente(id) ON DELETE SET NULL",
+            "CREATE INDEX IF NOT EXISTS ix_examenes_asignacion_id ON examenes (asignacion_id)",
+            "ALTER TABLE modulos "
+            "ADD COLUMN IF NOT EXISTS programa VARCHAR(20) NOT NULL DEFAULT 'MATEMATICAS'",
+            "CREATE INDEX IF NOT EXISTS ix_modulos_programa ON modulos (programa)",
+            "ALTER TABLE asignaciones_docente "
+            "ADD COLUMN IF NOT EXISTS programa VARCHAR(20) NOT NULL DEFAULT 'MATEMATICAS'",
+            "CREATE INDEX IF NOT EXISTS ix_asignaciones_programa ON asignaciones_docente (programa)",
+            "ALTER TABLE estudiantes "
+            "ADD COLUMN IF NOT EXISTS programa VARCHAR(20) NOT NULL DEFAULT 'MATEMATICAS'",
+            "CREATE INDEX IF NOT EXISTS ix_estudiantes_programa ON estudiantes (programa)",
+            "ALTER TABLE estudiantes "
+            "ADD COLUMN IF NOT EXISTS genera_acta_recojo BOOLEAN NOT NULL DEFAULT FALSE",
         )
+        tenia_acta_col = True
+        try:
+            col_res = await conn.execute(
+                text(
+                    "SELECT 1 FROM information_schema.columns "
+                    "WHERE table_name = 'horarios' AND column_name = 'requiere_acta_recojo'"
+                )
+            )
+            tenia_acta_col = col_res.first() is not None
+        except Exception:  # noqa: BLE001
+            pass
+
         for sql in migraciones:
             try:
                 await conn.execute(text(sql))
             except Exception:  # noqa: BLE001 - columna ya existente o dialecto sin soporte
                 logger.debug("Migración omitida (ya aplicada o no soportada): %s", sql)
+
+        try:
+            await conn.execute(
+                text(
+                    "ALTER TABLE horarios "
+                    "ADD COLUMN IF NOT EXISTS requiere_acta_recojo BOOLEAN NOT NULL DEFAULT FALSE"
+                )
+            )
+            if not tenia_acta_col:
+                await conn.execute(
+                    text(
+                        "UPDATE horarios SET requiere_acta_recojo = TRUE "
+                        "WHERE (hora_inicio = '10:15:00' AND hora_fin = '12:15:00') "
+                        "OR (hora_inicio = '14:00:00' AND hora_fin = '16:00:00')"
+                    )
+                )
+        except Exception:  # noqa: BLE001
+            logger.debug("Migración requiere_acta_recojo omitida")
     await seed()
+    async with SessionLocal() as db:
+        await academico.sincronizar_vigencia_estudiantes(db)
     logger.info("Aplicación lista en %s", os.getenv("BASE_URL", "http://localhost:8000"))
 
 
@@ -249,17 +319,37 @@ async def health(db: AsyncSession = Depends(get_db)) -> dict:
 @app.post("/api/auth/login", response_model=schemas.TokenOut, tags=["auth"])
 async def login(datos: schemas.LoginIn, db: AsyncSession = Depends(get_db)) -> schemas.TokenOut:
     email = datos.email.lower().strip()
-    usuario = await db.scalar(select(Usuario).where(func.lower(Usuario.email) == email))
-    if usuario is None or not verify_password(datos.password, usuario.password_hash):
+    sujeto: Usuario | Docente | None = await db.scalar(
+        select(Usuario).where(func.lower(Usuario.email) == email)
+    )
+    if sujeto is None:
+        sujeto = await db.scalar(
+            select(Docente).where(func.lower(Docente.email) == email)
+        )
+    if (
+        sujeto is None
+        or not sujeto.password_hash
+        or not verify_password(datos.password, sujeto.password_hash)
+    ):
         raise HTTPException(status_code=401, detail="Email o contraseña incorrectos.")
-    if not usuario.activo:
-        raise HTTPException(status_code=403, detail="Tu cuenta está desactivada. Contacta a la Directora.")
-    token = crear_token(usuario)
+    if not sujeto.activo:
+        raise HTTPException(
+            status_code=403, detail="Tu cuenta está desactivada. Contacta a la Directora."
+        )
+    token = crear_token(sujeto)
+    usuario_out = schemas.UsuarioOut(
+        id=sujeto.id,
+        nombre=sujeto.nombre,
+        email=sujeto.email or "",
+        rol=sujeto.rol,  # type: ignore[arg-type]
+        activo=sujeto.activo,
+        docente_id=sujeto.docente_id,
+    )
     respuesta = JSONResponse(
         {
             "access_token": token,
             "token_type": "bearer",
-            "usuario": schemas.UsuarioOut.model_validate(usuario).model_dump(),
+            "usuario": usuario_out.model_dump(),
         }
     )
     respuesta.set_cookie(
@@ -273,8 +363,15 @@ async def login(datos: schemas.LoginIn, db: AsyncSession = Depends(get_db)) -> s
 
 
 @app.get("/api/auth/me", response_model=schemas.UsuarioOut, tags=["auth"])
-async def me(usuario: Usuario = Depends(get_usuario_actual)) -> schemas.UsuarioOut:
-    return schemas.UsuarioOut.model_validate(usuario)
+async def me(usuario: Usuario | Docente = Depends(get_usuario_actual)) -> schemas.UsuarioOut:
+    return schemas.UsuarioOut(
+        id=usuario.id,
+        nombre=usuario.nombre,
+        email=usuario.email or "",
+        rol=usuario.rol,  # type: ignore[arg-type]
+        activo=usuario.activo,
+        docente_id=usuario.docente_id,
+    )
 
 
 # ===========================================================================
@@ -283,7 +380,7 @@ async def me(usuario: Usuario = Depends(get_usuario_actual)) -> schemas.UsuarioO
 @app.get("/api/dashboard", response_model=schemas.DashboardOut, tags=["dashboard"])
 async def dashboard(
     db: AsyncSession = Depends(get_db),
-    usuario: Usuario = Depends(get_usuario_actual),
+    usuario: Usuario = Depends(requiere_direccion_o_admin),
 ) -> schemas.DashboardOut:
     ahora_dt = ahora()
     eventos_hoy = (
@@ -352,7 +449,7 @@ async def listar_docentes(
     incluir_inactivos: bool = Query(False),
     q: str = Query("", max_length=80),
     db: AsyncSession = Depends(get_db),
-    _u: Usuario = Depends(get_usuario_actual),
+    _u: Usuario = Depends(requiere_direccion_o_admin),
 ) -> list[schemas.DocenteOut]:
     stmt = select(Docente)
     if not incluir_inactivos:
@@ -379,7 +476,7 @@ async def listar_docentes(
 )
 async def docentes_para_escaneo(
     db: AsyncSession = Depends(get_db),
-    _u: Usuario = Depends(get_usuario_actual),
+    _u: Usuario = Depends(requiere_direccion_o_admin),
 ) -> list[schemas.DocenteScanner]:
     """Precarga en memoria de la pantalla de escaneo (hasta 40 registros)."""
     docentes = (
@@ -406,6 +503,24 @@ async def _generar_credencial(db: AsyncSession, docente: Docente) -> None:
     await db.commit()
 
 
+async def _email_disponible(
+    db: AsyncSession, email: str, ignorar_docente_id: int | None = None, ignorar_usuario_id: int | None = None
+) -> bool:
+    limpio = email.lower().strip()
+    stmt_u = select(Usuario.id).where(func.lower(Usuario.email) == limpio)
+    if ignorar_usuario_id is not None:
+        stmt_u = stmt_u.where(Usuario.id != ignorar_usuario_id)
+    if await db.scalar(stmt_u):
+        return False
+
+    stmt_d = select(Docente.id).where(func.lower(Docente.email) == limpio)
+    if ignorar_docente_id is not None:
+        stmt_d = stmt_d.where(Docente.id != ignorar_docente_id)
+    if await db.scalar(stmt_d):
+        return False
+    return True
+
+
 @app.post("/api/docentes", response_model=schemas.DocenteOut, status_code=201, tags=["docentes"])
 async def crear_docente(
     datos: schemas.DocenteCreate,
@@ -421,6 +536,13 @@ async def crear_docente(
                 "Desactiva a alguno antes de registrar uno nuevo."
             ),
         )
+
+    email_norm = datos.email.lower().strip() if datos.email else None
+    if email_norm:
+        if not await _email_disponible(db, email_norm):
+            raise HTTPException(status_code=409, detail="Ese email ya está registrado en el sistema.")
+    if datos.password and not email_norm:
+        raise HTTPException(status_code=400, detail="Para asignar contraseña debes indicar un correo electrónico.")
 
     # Token único (reintenta ante la remota posibilidad de colisión)
     token = utils_qr.nuevo_qr_token()
@@ -438,6 +560,9 @@ async def crear_docente(
         qr_vigencia=utils_qr.vigencia_qr(),
         activo=datos.activo,
         tarifa_por_hora=datos.tarifa_por_hora,
+        email=email_norm,
+        password_hash=hash_password(datos.password) if datos.password else None,
+        rol=ROL_DOCENTE,
         foto_path="",
         credencial_path="",
         creado_en=ahora(),
@@ -466,7 +591,7 @@ async def crear_docente(
 async def obtener_docente(
     docente_id: int,
     db: AsyncSession = Depends(get_db),
-    _u: Usuario = Depends(get_usuario_actual),
+    _u: Usuario = Depends(requiere_direccion_o_admin),
 ) -> schemas.DocenteOut:
     docente = await db.get(Docente, docente_id)
     if docente is None:
@@ -496,6 +621,23 @@ async def editar_docente(
     # Un PUT que no toca la tarifa no debe ponerla en NULL.
     if "tarifa_por_hora" in cambios and cambios["tarifa_por_hora"] is None:
         cambios.pop("tarifa_por_hora")
+
+    password_nueva = cambios.pop("password", None)
+    if "email" in cambios:
+        nuevo_email = cambios["email"].lower().strip() if cambios["email"] else None
+        if nuevo_email:
+            if not await _email_disponible(db, nuevo_email, ignorar_docente_id=docente.id):
+                raise HTTPException(status_code=409, detail="Ese email ya está registrado en el sistema.")
+        cambios["email"] = nuevo_email
+
+    if password_nueva:
+        email_final = cambios.get("email", docente.email)
+        if not email_final:
+            raise HTTPException(
+                status_code=400,
+                detail="Asigna un correo electrónico al docente antes de definir su contraseña.",
+            )
+        docente.password_hash = hash_password(password_nueva)
 
     for campo, valor in cambios.items():
         setattr(docente, campo, valor)
@@ -651,7 +793,7 @@ async def credencial_png(
 @app.get("/api/credenciales/zip", tags=["docentes"])
 async def descargar_credenciales_zip(
     db: AsyncSession = Depends(get_db),
-    _u: Usuario = Depends(get_usuario_actual),
+    _u: Usuario = Depends(requiere_direccion_o_admin),
 ) -> Response:
     """Descarga un .zip con la credencial PNG de todos los docentes activos."""
     docentes = (
@@ -708,7 +850,7 @@ async def listar_eventos(
     hasta: Optional[date] = Query(None),
     solo_activos: bool = Query(True),
     db: AsyncSession = Depends(get_db),
-    _u: Usuario = Depends(get_usuario_actual),
+    _u: Usuario = Depends(requiere_direccion_o_admin),
 ) -> list[schemas.EventoOut]:
     stmt = select(Evento)
     if fecha:
@@ -727,7 +869,7 @@ async def listar_eventos(
 @app.get("/api/eventos/activo", response_model=Optional[schemas.EventoOut], tags=["eventos"])
 async def evento_activo(
     db: AsyncSession = Depends(get_db),
-    _u: Usuario = Depends(get_usuario_actual),
+    _u: Usuario = Depends(requiere_direccion_o_admin),
 ) -> Optional[schemas.EventoOut]:
     ev = await evento_en_bloque(db, ahora())
     return schemas.EventoOut.model_validate(ev) if ev else None
@@ -737,7 +879,7 @@ async def evento_activo(
 async def crear_evento(
     datos: schemas.EventoCreate,
     db: AsyncSession = Depends(get_db),
-    usuario: Usuario = Depends(get_usuario_actual),
+    usuario: Usuario = Depends(requiere_direccion_o_admin),
 ) -> schemas.EventoOut:
     if usuario.rol != ROL_DIRECTORA:
         if not datos.es_espontaneo:
@@ -989,7 +1131,7 @@ async def _fila_asistencia(a: Asistencia, n: int) -> schemas.AsistenciaOut:
 async def escanear_qr(
     datos: schemas.EscaneoIn,
     db: AsyncSession = Depends(get_db),
-    usuario: Usuario = Depends(get_usuario_actual),
+    usuario: Usuario = Depends(requiere_direccion_o_admin),
 ) -> schemas.EscaneoOut:
     token = datos.qr_token.strip()
     # Acepta el token crudo o la URL pública codificada en el QR
@@ -1145,7 +1287,7 @@ async def listar_asistencias(
     docente_id: Optional[int] = Query(None),
     evento_id: Optional[int] = Query(None),
     db: AsyncSession = Depends(get_db),
-    usuario: Usuario = Depends(get_usuario_actual),
+    usuario: Usuario = Depends(requiere_direccion_o_admin),
 ) -> list[schemas.AsistenciaOut]:
     fecha_desde = desde or hoy()
     fecha_hasta = hasta or hoy()
@@ -1165,7 +1307,7 @@ async def exportar_excel(
     hasta: Optional[date] = Query(None),
     docente_id: Optional[int] = Query(None),
     db: AsyncSession = Depends(get_db),
-    usuario: Usuario = Depends(get_usuario_actual),
+    usuario: Usuario = Depends(requiere_direccion_o_admin),
 ) -> Response:
     fecha_desde = desde or hoy()
     fecha_hasta = hasta or hoy()
@@ -1585,8 +1727,7 @@ async def crear_usuario(
     _u: Usuario = Depends(requiere_directora),
 ) -> schemas.UsuarioOut:
     email = datos.email.lower().strip()
-    existe = await db.scalar(select(Usuario).where(func.lower(Usuario.email) == email))
-    if existe:
+    if not await _email_disponible(db, email):
         raise HTTPException(status_code=409, detail="Ese email ya está registrado.")
     usuario = Usuario(
         nombre=datos.nombre.strip(),
@@ -1625,10 +1766,7 @@ async def editar_usuario(
         )
     if "email" in cambios and cambios["email"]:
         email = str(cambios["email"]).lower().strip()
-        otro = await db.scalar(
-            select(Usuario).where(func.lower(Usuario.email) == email, Usuario.id != usuario_id)
-        )
-        if otro:
+        if not await _email_disponible(db, email, ignorar_usuario_id=usuario_id):
             raise HTTPException(status_code=409, detail="Ese email ya está registrado.")
         cambios["email"] = email
     password = cambios.pop("password", None)

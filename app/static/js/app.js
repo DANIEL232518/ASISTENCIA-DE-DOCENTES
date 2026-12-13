@@ -300,13 +300,35 @@ const state = {
   escaneando: false,
 };
 
-const VISTAS = ['dashboard', 'escanear', 'historial', 'pagos', 'programar', 'docentes', 'credenciales', 'usuarios'];
+const VISTAS = [
+  'dashboard',
+  'escanear',
+  'historial',
+  'pagos',
+  'programar',
+  'docentes',
+  'credenciales',
+  'usuarios',
+  'matematicas',
+  'neurokids',
+  'vacantes',
+  'estudiantes',
+  'reportes-academicos',
+  'portal-alumnos',
+  'portal-escanear',
+  'portal-examenes',
+];
+
+const ES_VISTA_PROGRAMA = (v) =>
+  v === 'matematicas' || v === 'neurokids' || v === 'vacantes' || v === 'estudiantes';
 
 // Límite de docentes activos. Debe coincidir con MAX_DOCENTES_ACTIVOS del backend
 // (app/models.py). Se centraliza aquí para no repetir el número en la UI.
 const MAX_DOCENTES = 40;
 
 const esDirectora = () => !!USER && USER.rol === 'DIRECTORA';
+const esDocente = () => !!USER && USER.rol === 'DOCENTE';
+const esDireccionOAdmin = () => !!USER && (USER.rol === 'DIRECTORA' || USER.rol === 'ADMIN');
 
 function iniciarApp() {
   const shell = $('#view-dashboard');
@@ -327,17 +349,19 @@ function iniciarApp() {
 
   api('/api/auth/me')
     .then((u) => {
+      const cambioRol = !USER || USER.rol !== u.rol;
       USER = u;
       guardarSesion(TOKEN, u);
       pintarUsuario();
       aplicarPermisos();
+      if (cambioRol) enrutar();
     })
     .catch(() => {});
 
   enrutar();
 }
 
-const ETIQUETAS_ROL = { DIRECTORA: 'Dirección', ADMIN: 'Secretaría' };
+const ETIQUETAS_ROL = { DIRECTORA: 'Dirección', ADMIN: 'Secretaría', DOCENTE: 'Docente' };
 
 function etiquetaRol(rol) {
   return ETIQUETAS_ROL[rol] || rol || '—';
@@ -351,8 +375,18 @@ function pintarUsuario() {
 
 function aplicarPermisos() {
   const directora = esDirectora();
+  const dirOAdmin = esDireccionOAdmin();
+  const docente = esDocente();
   $$('[data-solo-directora]').forEach((el) => {
     if (directora) el.removeAttribute('hidden');
+    else el.setAttribute('hidden', 'hidden');
+  });
+  $$('[data-solo-direccion-admin]').forEach((el) => {
+    if (dirOAdmin) el.removeAttribute('hidden');
+    else el.setAttribute('hidden', 'hidden');
+  });
+  $$('[data-solo-docente]').forEach((el) => {
+    if (docente) el.removeAttribute('hidden');
     else el.setAttribute('hidden', 'hidden');
   });
 }
@@ -370,24 +404,45 @@ function enlazarNavegacion() {
 }
 
 function mostrarVista(vista) {
+  const secObjetivo = ES_VISTA_PROGRAMA(vista) ? 'programa' : vista;
+  const vistos = new Set();
   VISTAS.forEach((v) => {
-    const sec = $(`#view-${v}`);
+    const id = ES_VISTA_PROGRAMA(v) ? 'programa' : v;
+    if (vistos.has(id)) return;
+    vistos.add(id);
+    const sec = $(`#view-${id}`);
     if (!sec) return;
-    const activa = v === vista;
+    const activa = id === secObjetivo;
     sec.classList.toggle('view-active', activa);
     sec.classList.toggle('view', !activa);
   });
+  const navActivo =
+    vista === 'vacantes' || vista === 'estudiantes'
+      ? (window.Academico && window.Academico.getPrograma
+          ? window.Academico.getPrograma().toLowerCase()
+          : 'matematicas')
+      : vista;
   $$('[data-nav]').forEach((btn) => {
-    btn.classList.toggle('nav-pill-active', btn.dataset.nav === vista);
+    btn.classList.toggle('nav-pill-active', btn.dataset.nav === navActivo);
   });
   state.vista = vista;
   window.scrollTo({ top: 0, behavior: 'smooth' });
 }
 
 async function enrutar() {
-  const vista = (location.hash.replace('#/', '') || 'dashboard').split('?')[0];
-  const destino = VISTAS.includes(vista) ? vista : 'dashboard';
+  const vista = (location.hash.replace('#/', '') || (esDocente() ? 'portal-alumnos' : 'dashboard')).split('?')[0];
+  let destino = VISTAS.includes(vista) ? vista : (esDocente() ? 'portal-alumnos' : 'dashboard');
+
+  if (esDocente() && !destino.startsWith('portal-')) {
+    destino = 'portal-alumnos';
+  } else if (!esDocente() && destino.startsWith('portal-')) {
+    destino = 'dashboard';
+  }
+
   if (destino !== 'escanear') Scanner.detener();
+  if (destino !== 'portal-escanear' && window.Academico && window.Academico.detenerEscaner) {
+    window.Academico.detenerEscaner();
+  }
 
   mostrarVista(destino);
   try {
@@ -399,6 +454,7 @@ async function enrutar() {
     else if (destino === 'docentes') await cargarDocentes();
     else if (destino === 'credenciales') await cargarCredenciales();
     else if (destino === 'usuarios') await cargarUsuarios();
+    else if (window.Academico && window.Academico.enrutar) await window.Academico.enrutar(destino);
   } catch (e) {
     toast(e.message, 'error');
   }
@@ -1826,6 +1882,9 @@ async function cargarDocentes() {
           <p class="mt-1 text-xs font-semibold ${d.tarifa_por_hora > 0 ? 'text-slate-600 dark:text-slate-300' : 'text-rose-500'}">
             ${d.tarifa_por_hora > 0 ? `Tarifa: ${soles(d.tarifa_por_hora)} / hora` : 'Sin tarifa por hora'}
           </p>
+          <p class="mt-0.5 truncate text-[11px] font-medium ${d.tiene_acceso ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-400'}">
+            ${d.tiene_acceso ? `Portal: ${esc(d.email)}` : 'Sin acceso al portal'}
+          </p>
         </div>
         <span class="${d.activo ? 'badge-puntual' : 'badge-neutral'}">${d.activo ? 'Activo' : 'Inactivo'}</span>
       </div>
@@ -1914,10 +1973,14 @@ function abrirFormDocente(id = null) {
       $('#docApellidos').value = d.apellidos;
       $('#docEspecialidad').value = d.especialidad || '';
       $('#docTarifa').value = Number(d.tarifa_por_hora || 0).toFixed(2);
+      $('#docEmail').value = d.email || '';
+      $('#docPassword').value = '';
       $('#docActivo').checked = !!d.activo;
     }
   } else {
     $('#modalDocenteTitulo').textContent = 'Nuevo docente';
+    $('#docEmail').value = '';
+    $('#docPassword').value = '';
     $('#docActivo').checked = true;
   }
   abrirModal('modalDocente');
@@ -1933,13 +1996,17 @@ function enlazarDocentes() {
   form.addEventListener('submit', async (ev) => {
     ev.preventDefault();
     const id = $('#docId').value;
+    const emailVal = ($('#docEmail') ? $('#docEmail').value : '').trim();
+    const passVal = $('#docPassword') ? $('#docPassword').value : '';
     const payload = {
       nombres: $('#docNombres').value.trim(),
       apellidos: $('#docApellidos').value.trim(),
       especialidad: $('#docEspecialidad').value.trim(),
       tarifa_por_hora: Number($('#docTarifa').value || 0),
       activo: $('#docActivo').checked,
+      email: emailVal || null,
     };
+    if (passVal) payload.password = passVal;
     const archivo = $('#docFoto').files[0];
     try {
       let docenteId = id;
@@ -2181,6 +2248,9 @@ function cerrarModal(id) {
     procesarEscaneo._ultimo = null;
     procesarEscaneo._t = 0;
   }
+  if (id === 'modalConfirmarAsistenciaEst' && window.Academico && window.Academico.alCerrarConfirmacion) {
+    window.Academico.alCerrarConfirmacion();
+  }
 }
 
 function debounce(fn, ms) {
@@ -2263,7 +2333,23 @@ function enlazarAcciones() {
       if (typeof input.click === 'function') input.click();
     });
   });
-  ['modalDocente', 'modalTarifa', 'modalUsuario', 'modalCredencial', 'modalSelectorEvento'].forEach((id) => {
+  const todosModales = [
+    'modalDocente',
+    'modalTarifa',
+    'modalUsuario',
+    'modalCredencial',
+    'modalSelectorEvento',
+    'modalEstudiante',
+    'modalCredencialEstudiante',
+    'modalExamen',
+    'modalNotasExamen',
+    'modalAlumnoDetalle',
+    'modalHorario',
+    'modalModulo',
+    'modalAsignacion',
+    'modalConfirmarAsistenciaEst',
+  ];
+  todosModales.forEach((id) => {
     const m = document.getElementById(id);
     if (!m) return;
     m.addEventListener('click', (ev) => {
@@ -2271,11 +2357,13 @@ function enlazarAcciones() {
     });
   });
   document.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Escape')
-      ['modalDocente', 'modalTarifa', 'modalUsuario', 'modalCredencial', 'modalSelectorEvento'].forEach(cerrarModal);
+    if (ev.key === 'Escape') todosModales.forEach(cerrarModal);
   });
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) Scanner.detener();
+    if (document.hidden) {
+      Scanner.detener();
+      if (window.Academico && window.Academico.detenerEscaner) window.Academico.detenerEscaner();
+    }
   });
 
   const credBuscar = $('#credBuscar');
@@ -2287,6 +2375,7 @@ function enlazarAcciones() {
   enlazarDocentes();
   enlazarPagos();
   enlazarUsuarios();
+  if (window.Academico && window.Academico.enlazar) window.Academico.enlazar();
 }
 
 /* ------------------------------------------------------------------ */
