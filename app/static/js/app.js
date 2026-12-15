@@ -187,12 +187,13 @@ function pintarTema(oscuro) {
 }
 
 function temaGuardado() {
+  // Claro (verde) por defecto: el oscuro solo se respeta si fue elegido explícitamente.
   try {
     const t = localStorage.getItem('tema');
     if (t === 'dark') return true;
     if (t === 'light') return false;
   } catch (e) {}
-  return window.matchMedia('(prefers-color-scheme: dark)').matches;
+  return false;
 }
 
 let _temaListo = false;
@@ -298,6 +299,7 @@ const state = {
   escaneados: new Set(),
   vista: 'dashboard',
   escaneando: false,
+  docentesTab: 'fichas',
 };
 
 const VISTAS = [
@@ -307,20 +309,16 @@ const VISTAS = [
   'pagos',
   'programar',
   'docentes',
-  'credenciales',
   'usuarios',
-  'matematicas',
-  'neurokids',
-  'vacantes',
-  'estudiantes',
+  'academico',
   'reportes-academicos',
   'portal-alumnos',
   'portal-escanear',
   'portal-examenes',
 ];
 
-const ES_VISTA_PROGRAMA = (v) =>
-  v === 'matematicas' || v === 'neurokids' || v === 'vacantes' || v === 'estudiantes';
+// Un solo panel académico: el programa se elige dentro de la vista.
+const ES_VISTA_PROGRAMA = (v) => v === 'academico';
 
 // Límite de docentes activos. Debe coincidir con MAX_DOCENTES_ACTIVOS del backend
 // (app/models.py). Se centraliza aquí para no repetir el número en la UI.
@@ -416,12 +414,7 @@ function mostrarVista(vista) {
     sec.classList.toggle('view-active', activa);
     sec.classList.toggle('view', !activa);
   });
-  const navActivo =
-    vista === 'vacantes' || vista === 'estudiantes'
-      ? (window.Academico && window.Academico.getPrograma
-          ? window.Academico.getPrograma().toLowerCase()
-          : 'matematicas')
-      : vista;
+  const navActivo = vista;
   $$('[data-nav]').forEach((btn) => {
     btn.classList.toggle('nav-pill-active', btn.dataset.nav === navActivo);
   });
@@ -431,7 +424,24 @@ function mostrarVista(vista) {
 
 async function enrutar() {
   const vista = (location.hash.replace('#/', '') || (esDocente() ? 'portal-alumnos' : 'dashboard')).split('?')[0];
-  let destino = VISTAS.includes(vista) ? vista : (esDocente() ? 'portal-alumnos' : 'dashboard');
+  // Enlaces históricos (#/matematicas, #/neurokids) siguen funcionando: ahora
+  // abren el único panel académico con el programa elegido.
+  let destino;
+  if (vista === 'matematicas' || vista === 'neurokids') {
+    if (window.Academico && window.Academico.setPrograma) {
+      window.Academico.setPrograma(vista.toUpperCase());
+    }
+    destino = 'academico';
+  } else if (vista === 'credenciales') {
+    // Legacy: las credenciales ahora son una pestaña dentro de Docentes.
+    destino = 'docentes';
+    state.docentesTab = 'credenciales';
+  } else if (vista === 'vacantes' || vista === 'estudiantes') {
+    destino = 'academico';
+    if (window.Academico && window.Academico.setSubtab) window.Academico.setSubtab(vista);
+  } else {
+    destino = VISTAS.includes(vista) ? vista : (esDocente() ? 'portal-alumnos' : 'dashboard');
+  }
 
   if (esDocente() && !destino.startsWith('portal-')) {
     destino = 'portal-alumnos';
@@ -452,7 +462,9 @@ async function enrutar() {
     else if (destino === 'pagos') await cargarPagos();
     else if (destino === 'programar') await cargarProgramacion();
     else if (destino === 'docentes') await cargarDocentes();
-    else if (destino === 'credenciales') await cargarCredenciales();
+    else if (destino === 'academico' && window.Academico && window.Academico.enrutar) {
+      await window.Academico.enrutar('academico');
+    }
     else if (destino === 'usuarios') await cargarUsuarios();
     else if (window.Academico && window.Academico.enrutar) await window.Academico.enrutar(destino);
   } catch (e) {
@@ -1841,6 +1853,7 @@ function enlazarProgramacion() {
 /* Docentes                                                            */
 /* ------------------------------------------------------------------ */
 async function cargarDocentes() {
+  cambiarTabDocentes(state.docentesTab || 'fichas');
   const incluir = $('#docInactivos').checked;
   const q = $('#docBuscar').value.trim();
   const params = new URLSearchParams();
@@ -1986,9 +1999,23 @@ function abrirFormDocente(id = null) {
   abrirModal('modalDocente');
 }
 
+function cambiarTabDocentes(tab) {
+  state.docentesTab = tab === 'credenciales' ? 'credenciales' : 'fichas';
+  const cred = state.docentesTab === 'credenciales';
+  $('#panelDocFichas').hidden = cred;
+  $('#panelDocCredenciales').hidden = !cred;
+  $('#btnTabDocFichas').className = cred ? 'btn-soft !py-2 text-xs' : 'btn-primary !py-2 text-xs';
+  $('#btnTabDocCredenciales').className = cred ? 'btn-primary !py-2 text-xs' : 'btn-soft !py-2 text-xs';
+  if (cred) cargarCredenciales();
+}
+
 function enlazarDocentes() {
   const form = $('#formDocente');
   if (!form) return;
+  const tabFichas = $('#btnTabDocFichas');
+  const tabCred = $('#btnTabDocCredenciales');
+  if (tabFichas) tabFichas.addEventListener('click', () => cambiarTabDocentes('fichas'));
+  if (tabCred) tabCred.addEventListener('click', () => cambiarTabDocentes('credenciales'));
   $('#btnNuevoDocente').addEventListener('click', () => abrirFormDocente(null));
   $('#docBuscar').addEventListener('input', debounce(() => cargarDocentes(), 350));
   $('#docInactivos').addEventListener('change', () => cargarDocentes());
@@ -2288,6 +2315,15 @@ function enlazarAcciones() {
     }
   });
 
+  const irExamenes = $('#btnIrExamenes');
+  if (irExamenes) {
+    irExamenes.addEventListener('click', () => {
+      if (window.Academico && window.Academico.setSubtab) window.Academico.setSubtab('examenes');
+      if (location.hash === '#/academico') enrutar();
+      else location.hash = '#/academico';
+    });
+  }
+
   $('#btnExportar').addEventListener('click', descargarExcel);
   ['#fDesde', '#fHasta', '#fDocente'].forEach((sel) => {
     $(sel).addEventListener('change', () => consultarHistorial());
@@ -2343,6 +2379,7 @@ function enlazarAcciones() {
     'modalCredencialEstudiante',
     'modalExamen',
     'modalNotasExamen',
+    'modalExamenDireccion',
     'modalAlumnoDetalle',
     'modalHorario',
     'modalModulo',

@@ -68,11 +68,12 @@ async def main() -> None:
             check("academico.js servido", r.status_code == 200 and len(r.content) > 5000, str(r.status_code))
             r = await c.get("/")
             check(
-                "GET / contiene vistas de Matematicas, Neurokids, portal y WhatsApp",
+                "GET / contiene panel académico único, portal y WhatsApp",
                 r.status_code == 200
                 and "view-programa" in r.text
-                and 'data-nav="matematicas"' in r.text
-                and 'data-nav="neurokids"' in r.text
+                and 'data-nav="academico"' in r.text
+                and 'data-programa="NEUROKIDS"' in r.text
+                and "panelProgExamenes" in r.text
                 and "neurokidsListaCard" in r.text
                 and "view-portal-alumnos" in r.text
                 and "51979097247" in r.text,
@@ -591,6 +592,47 @@ async def main() -> None:
                 },
             )
             check("guardar calificaciones en lote", r.status_code == 200 and r.json()["guardados"] == 2, r.text[:120])
+
+            # 8b. Los exámenes del docente llegan a Dirección/Secretaría para imprimir
+            r = await c.get("/api/academico/examenes", headers=h_dir)
+            examenes_dir = r.json() if r.status_code == 200 else []
+            ex_dir = next((x for x in examenes_dir if x["id"] == ex_id), None)
+            check(
+                "Dirección ve el examen publicado por el docente",
+                r.status_code == 200
+                and ex_dir is not None
+                and ex_dir["docente_id"] == doc_a_id
+                and ex_dir["programa"] == "MATEMATICAS"
+                and ex_dir["total_calificados"] == 2,
+                f"status={r.status_code} total={len(examenes_dir)}",
+            )
+            check(
+                "Dirección ve el archivo adjunto para imprimir",
+                ex_dir is not None and ex_dir["archivo_url"].startswith("https://drive.google.com/"),
+                str(ex_dir.get("archivo_url") if ex_dir else ""),
+            )
+            r = await c.get(
+                "/api/academico/examenes",
+                headers=h_dir,
+                params={"docente_id": doc_a_id, "programa": "MATEMATICAS", "q": "Parcial"},
+            )
+            check(
+                "filtros de programa/docente/búsqueda en exámenes",
+                r.status_code == 200 and any(x["id"] == ex_id for x in r.json()),
+                str(r.status_code),
+            )
+            r = await c.get(f"/api/academico/examenes/{ex_id}/notas", headers=h_dir)
+            notas_dir = r.json() if r.status_code == 200 else []
+            check(
+                "Dirección consulta las notas del examen para imprimir",
+                r.status_code == 200
+                and any(n["estudiante_id"] == est_vig["id"] and abs(n["nota"] - 18.5) < 0.01 for n in notas_dir),
+                f"status={r.status_code} notas={len(notas_dir)}",
+            )
+            r = await c.get("/api/academico/examenes", headers=h_doc_a)
+            check("DOCENTE no accede al listado de Dirección -> 403", r.status_code == 403, str(r.status_code))
+            r = await c.get("/api/academico/examenes", headers=h_adm)
+            check("Secretaría ve el listado de exámenes -> 200", r.status_code == 200, str(r.status_code))
 
             r = await c.post(
                 f"/api/portal/alumnos/{est_vig['id']}/observaciones",

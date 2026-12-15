@@ -729,6 +729,12 @@ class ExamenOut(ORMModel):
     total_calificados: int = 0
 
 
+class ExamenDireccionOut(ExamenOut):
+    """Examen subido por un docente, visible para Dirección/Secretaría (impresión)."""
+
+    programa: Programa = "MATEMATICAS"
+
+
 class NotaItemIn(BaseModel):
     estudiante_id: int = Field(gt=0)
     nota: Decimal = Field(ge=0, le=100)

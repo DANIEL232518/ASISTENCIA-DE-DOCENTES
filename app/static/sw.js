@@ -6,7 +6,7 @@
                    pegado en la caché del navegador).
    - API y datos : network-only (los datos deben ser siempre reales).
 */
-const VERSION = 'asistencia-v1.4.0';
+const VERSION = 'asistencia-v1.5.1';
 const SHELL = [
   '/',
   '/login',

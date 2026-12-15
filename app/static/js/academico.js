@@ -79,22 +79,41 @@
         : 'Módulos de Matemáticas (Primaria y Secundaria)';
     }
 
-    const verVac = acadState.subtabPrograma === 'vacantes';
-    if ($('#panelProgEstudiantes')) $('#panelProgEstudiantes').hidden = verVac;
-    if ($('#panelProgVacantes')) $('#panelProgVacantes').hidden = !verVac;
-    if ($('#btnTabProgEstudiantes')) {
-      $('#btnTabProgEstudiantes').className = verVac ? 'btn-soft text-xs' : 'btn-primary text-xs';
-    }
-    if ($('#btnTabProgVacantes')) {
-      $('#btnTabProgVacantes').className = verVac ? 'btn-primary text-xs' : 'btn-soft text-xs';
-    }
+    const sub = acadState.subtabPrograma;
+    if ($('#panelProgEstudiantes')) $('#panelProgEstudiantes').hidden = sub !== 'estudiantes';
+    if ($('#panelProgVacantes')) $('#panelProgVacantes').hidden = sub !== 'vacantes';
+    if ($('#panelProgExamenes')) $('#panelProgExamenes').hidden = sub !== 'examenes';
+    [['#btnTabProgEstudiantes', 'estudiantes'], ['#btnTabProgVacantes', 'vacantes'], ['#btnTabProgExamenes', 'examenes']].forEach(
+      ([sel, nombre]) => {
+        const boton = $(sel);
+        if (boton) boton.className = sub === nombre ? 'btn-primary text-xs' : 'btn-soft text-xs';
+      }
+    );
+    $$('#programaSwitch [data-programa]').forEach((boton) => {
+      boton.className = boton.dataset.programa === acadState.programaActivo
+        ? 'btn-primary !px-3 !py-1.5 text-xs'
+        : 'btn-soft !px-3 !py-1.5 text-xs';
+    });
   }
 
   async function cambiarSubtabPrograma(subtab) {
-    acadState.subtabPrograma = subtab === 'vacantes' ? 'vacantes' : 'estudiantes';
+    acadState.subtabPrograma = ['vacantes', 'examenes'].includes(subtab) ? subtab : 'estudiantes';
     aplicarProgramaUI();
     if (acadState.subtabPrograma === 'vacantes') await cargarVacantes();
+    else if (acadState.subtabPrograma === 'examenes') await cargarExamenesDireccion();
     else await cargarEstudiantes();
+  }
+
+  /** Cambia el programa activo dentro del panel único (botones y enlaces antiguos). */
+  async function setPrograma(programa) {
+    acadState.programaActivo = String(programa).toUpperCase() === 'NEUROKIDS' ? 'NEUROKIDS' : 'MATEMATICAS';
+    aplicarProgramaUI();
+    if (state.vista === 'academico') await cambiarSubtabPrograma(acadState.subtabPrograma);
+  }
+
+  /** Selecciona una pestaña del panel único (accesos rápidos y enlaces antiguos). */
+  async function setSubtab(subtab) {
+    await cambiarSubtabPrograma(subtab);
   }
 
   function abrirActaEstudiante(id) {
@@ -1582,16 +1601,124 @@
   }
 
   /* ------------------------------------------------------------------ */
+  /* DIRECCIÓN: Exámenes publicados por docentes (solo lectura/impresión) */
+  /* ------------------------------------------------------------------ */
+  function paramsExamenesDireccion() {
+    const p = new URLSearchParams();
+    const desde = $('#exDirDesde') ? $('#exDirDesde').value : '';
+    const hasta = $('#exDirHasta') ? $('#exDirHasta').value : '';
+    const prog = $('#exDirPrograma') ? $('#exDirPrograma').value : '';
+    const doc = $('#exDirDocente') ? $('#exDirDocente').value : '';
+    const q = $('#exDirBuscar') ? $('#exDirBuscar').value.trim() : '';
+    if (desde) p.set('desde', desde);
+    if (hasta) p.set('hasta', hasta);
+    if (prog) p.set('programa', prog);
+    if (doc) p.set('docente_id', doc);
+    if (q) p.set('q', q);
+    return p;
+  }
+
+  async function cargarExamenesDireccion() {
+    const tabla = $('#exDirTabla');
+    if (!tabla) return;
+    try {
+      const examenes = await api(`/api/academico/examenes?${paramsExamenesDireccion().toString()}`);
+      $('#exDirTotal').textContent = examenes.length;
+      $('#exDirConArchivo').textContent = examenes.filter((x) => !!x.archivo_url).length;
+      $('#exDirSinNotas').textContent = examenes.filter((x) => !x.total_calificados).length;
+      $('#exDirDocentes').textContent = new Set(examenes.map((x) => x.docente_id)).size;
+      $('#exDirPeriodo').textContent = `${examenes.length} evaluación(es) en el filtro`;
+      $('#exDirVacio').hidden = examenes.length > 0;
+
+      tabla.innerHTML = examenes
+        .map(
+          (ex) => `
+        <tr>
+          <td class="td whitespace-nowrap text-xs">${fechaCorta(ex.fecha_evaluacion)}</td>
+          <td class="td text-xs">
+            <p class="font-semibold text-slate-900 dark:text-white">${esc(ex.titulo)}</p>
+            <p class="mt-0.5 line-clamp-2 text-slate-500 dark:text-slate-400">${esc(ex.descripcion || 'Sin descripción')}</p>
+          </td>
+          <td class="td text-xs">
+            <p class="font-semibold">${esc(nombrePrograma(ex.programa))}</p>
+            <p class="text-slate-500 dark:text-slate-400">${esc(ex.modulo_nombre || 'Sin bloque')} ${ex.horario_texto ? '· ' + esc(ex.horario_texto) : ''}</p>
+          </td>
+          <td class="td text-xs">${esc(ex.docente_nombre || '—')}</td>
+          <td class="td text-xs"><span class="${ex.total_calificados ? 'badge-puntual' : 'badge-tardanza'}">${ex.total_calificados} nota(s)</span></td>
+          <td class="td text-xs">${ex.archivo_url ? '<span class="badge-puntual">Adjunto</span>' : '<span class="badge-neutral">Solo enlace</span>'}</td>
+          <td class="td text-right whitespace-nowrap">
+            <button type="button" class="btn-soft !px-2 !py-1 text-xs" data-ex-dir-notas="${ex.id}">Ver notas</button>
+            ${ex.archivo_url ? `<a href="${esc(ex.archivo_url)}" target="_blank" rel="noopener" class="btn-primary !px-2 !py-1 text-xs">Abrir / imprimir</a>` : ''}
+          </td>
+        </tr>`
+        )
+        .join('');
+
+      $$('[data-ex-dir-notas]', tabla).forEach((boton) => {
+        boton.addEventListener('click', () => abrirNotasExamenDireccion(Number(boton.dataset.exDirNotas), examenes));
+      });
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  }
+
+  async function abrirNotasExamenDireccion(examenId, examenes) {
+    const ex = (examenes || []).find((x) => x.id === examenId);
+    if (!ex) return;
+    try {
+      const notas = await api(`/api/academico/examenes/${examenId}/notas`);
+      $('#exDirModalTitulo').textContent = ex.titulo;
+      $('#exDirModalMeta').textContent = `${nombrePrograma(ex.programa)} · ${fechaCorta(ex.fecha_evaluacion)} · ${ex.docente_nombre}`;
+      $('#exDirModalDesc').textContent = ex.descripcion || 'Sin descripción registrada.';
+      const archivo = $('#exDirModalArchivo');
+      archivo.hidden = !ex.archivo_url;
+      archivo.href = ex.archivo_url || '#';
+      $('#exDirNotasBody').innerHTML = notas.length
+        ? notas
+            .map(
+              (n) => `
+          <tr>
+            <td class="td font-mono text-xs">${esc(n.numero_matricula)}</td>
+            <td class="td text-xs font-semibold">${esc(n.estudiante_nombre)}</td>
+            <td class="td text-xs">${esc(n.estudiante_grado)}</td>
+            <td class="td text-right text-xs font-bold">${n.nota !== null && n.nota !== undefined ? Number(n.nota).toFixed(2) : '—'}</td>
+          </tr>`
+            )
+            .join('')
+        : '<tr><td colspan="4" class="py-6 text-center text-sm text-slate-400">El docente aún no registró calificaciones.</td></tr>';
+      abrirModal('modalExamenDireccion');
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
   /* Enlazado de eventos                                                 */
   /* ------------------------------------------------------------------ */
   function enlazar() {
-    // Tabs de programa (Estudiantes vs Vacantes)
+    // Selector de programa (un solo panel Académico)
+    $$('#programaSwitch [data-programa]').forEach((boton) => {
+      boton.addEventListener('click', () => setPrograma(boton.dataset.programa));
+    });
+
+    // Pestañas del panel académico
     if ($('#btnTabProgEstudiantes')) {
       $('#btnTabProgEstudiantes').addEventListener('click', () => cambiarSubtabPrograma('estudiantes'));
     }
     if ($('#btnTabProgVacantes')) {
       $('#btnTabProgVacantes').addEventListener('click', () => cambiarSubtabPrograma('vacantes'));
     }
+    if ($('#btnTabProgExamenes')) {
+      $('#btnTabProgExamenes').addEventListener('click', () => cambiarSubtabPrograma('examenes'));
+    }
+
+    // Filtros del listado de exámenes para Dirección
+    ['#exDirBuscar', '#exDirPrograma', '#exDirDocente', '#exDirDesde', '#exDirHasta'].forEach((sel) => {
+      const el = $(sel);
+      if (!el) return;
+      const actualizar = sel === '#exDirBuscar' ? debounce(() => cargarExamenesDireccion(), 300) : () => cargarExamenesDireccion();
+      el.addEventListener(sel === '#exDirBuscar' ? 'input' : 'change', actualizar);
+    });
 
     // Vacantes, Horarios, Módulos y Asignaciones
     if ($('#btnNuevoHorario')) $('#btnNuevoHorario').addEventListener('click', () => abrirFormHorario(null));
@@ -1974,22 +2101,26 @@
   window.Academico = {
     enlazar,
     getPrograma: () => acadState.programaActivo,
+    setPrograma,
+    setSubtab,
     detenerEscaner: () => PortalScanner.detener(),
     alCerrarConfirmacion: () => {
       procesarEscaneoAlumno._ultimo = null;
       procesarEscaneoAlumno._t = 0;
     },
     enrutar: async (destino) => {
-      if (destino === 'matematicas') {
-        acadState.programaActivo = 'MATEMATICAS';
+      if (destino === 'academico') {
         await cambiarSubtabPrograma(acadState.subtabPrograma || 'estudiantes');
+      } else if (destino === 'matematicas') {
+        await setPrograma('MATEMATICAS');
       } else if (destino === 'neurokids') {
-        acadState.programaActivo = 'NEUROKIDS';
-        await cambiarSubtabPrograma(acadState.subtabPrograma || 'estudiantes');
+        await setPrograma('NEUROKIDS');
       } else if (destino === 'vacantes') {
         await cambiarSubtabPrograma('vacantes');
       } else if (destino === 'estudiantes') {
         await cambiarSubtabPrograma('estudiantes');
+      } else if (destino === 'examenes') {
+        await cambiarSubtabPrograma('examenes');
       } else if (destino === 'reportes-academicos') await cargarReportesAcademicos();
       else if (destino === 'portal-alumnos') await cargarPortalAlumnos();
       else if (destino === 'portal-escanear') await cargarPortalEscaner();

@@ -1188,7 +1188,101 @@ async def acta_compromiso_estudiante(
 
 
 # ===========================================================================
-# 2. REPORTES ACADÉMICOS PARA DIRECCIÓN / ADMIN
+# 2. EXÁMENES PUBLICADOS POR DOCENTES (DIRECCIÓN / SECRETARÍA · IMPRESIÓN)
+# ===========================================================================
+async def _notas_examen_out(db: AsyncSession, ex: Examen) -> list[schemas.CalificacionOut]:
+    """Notas de un examen en orden de alumno (compartido por portal y Dirección)."""
+    stmt_est = (
+        select(Estudiante)
+        .where(Estudiante.docente_id == ex.docente_id)
+        .order_by(Estudiante.apellidos.asc(), Estudiante.nombres.asc())
+    )
+    if ex.asignacion_id is not None:
+        stmt_est = stmt_est.where(Estudiante.asignacion_id == ex.asignacion_id)
+    alumnos = (await db.scalars(stmt_est)).all()
+    cals = (
+        await db.scalars(select(Calificacion).where(Calificacion.examen_id == ex.id))
+    ).all()
+    mapa = {c.estudiante_id: c for c in cals}
+
+    return [
+        schemas.CalificacionOut(
+            id=mapa[est.id].id if est.id in mapa else None,
+            examen_id=ex.id,
+            estudiante_id=est.id,
+            numero_matricula=est.numero_matricula,
+            estudiante_nombre=est.nombre_completo,
+            estudiante_grado=est.grado,
+            nota=float(mapa[est.id].nota) if est.id in mapa else None,
+            created_at=mapa[est.id].created_at if est.id in mapa else None,
+        )
+        for est in alumnos
+    ]
+
+
+@router.get("/api/academico/examenes", response_model=list[schemas.ExamenDireccionOut])
+async def listar_examenes_direccion(
+    desde: Optional[date] = Query(None),
+    hasta: Optional[date] = Query(None),
+    programa: Optional[str] = Query(None),
+    docente_id: Optional[int] = Query(None),
+    q: str = Query("", max_length=80),
+    db: AsyncSession = Depends(get_db),
+    _u: Usuario = Depends(requiere_direccion_o_admin),
+) -> list[schemas.ExamenDireccionOut]:
+    """Todos los exámenes que los docentes publicaron, para impresión en Dirección.
+
+    La lista es de solo lectura: el alta/edición sigue siendo competencia del
+    docente en su portal. Aquí solo se consulta, se filtra y se imprime.
+    """
+    stmt = select(Examen).order_by(Examen.fecha_evaluacion.desc(), Examen.id.desc())
+    if desde:
+        stmt = stmt.where(Examen.fecha_evaluacion >= desde)
+    if hasta:
+        stmt = stmt.where(Examen.fecha_evaluacion <= hasta)
+    if docente_id:
+        stmt = stmt.where(Examen.docente_id == docente_id)
+    examenes = (await db.scalars(stmt)).all()
+
+    prog = programa.strip().upper() if programa else ""
+    texto = q.strip().casefold()
+    salida: list[schemas.ExamenDireccionOut] = []
+    for ex in examenes:
+        datos = (await _examen_out(db, ex)).model_dump()
+        datos["programa"] = (
+            ex.asignacion.programa
+            if ex.asignacion is not None and ex.asignacion.programa
+            else PROGRAMA_MATEMATICAS
+        )
+        if prog and datos["programa"] != prog:
+            continue
+        if texto and not any(
+            texto in str(datos.get(campo) or "").casefold()
+            for campo in ("titulo", "descripcion", "docente_nombre", "modulo_nombre")
+        ):
+            continue
+        salida.append(schemas.ExamenDireccionOut(**datos))
+    return salida
+
+
+@router.get(
+    "/api/academico/examenes/{examen_id}/notas",
+    response_model=list[schemas.CalificacionOut],
+)
+async def notas_examen_direccion(
+    examen_id: int,
+    db: AsyncSession = Depends(get_db),
+    _u: Usuario = Depends(requiere_direccion_o_admin),
+) -> list[schemas.CalificacionOut]:
+    """Notas del examen para Dirección (solo lectura, para imprimir el acta)."""
+    ex = await db.get(Examen, examen_id)
+    if ex is None:
+        raise HTTPException(status_code=404, detail="Examen no encontrado.")
+    return await _notas_examen_out(db, ex)
+
+
+# ===========================================================================
+# 3. REPORTES ACADÉMICOS PARA DIRECCIÓN / ADMIN
 # ===========================================================================
 @router.get("/api/academico/reportes")
 async def reportes_academicos_direccion(
@@ -1355,7 +1449,7 @@ async def exportar_reporte_academico_direccion(
 
 
 # ===========================================================================
-# 3. PORTAL DEL DOCENTE (Bloques, Alumnos, Escáner QR, Exámenes, Notas, Obs.)
+# 4. PORTAL DEL DOCENTE (Bloques, Alumnos, Escáner QR, Exámenes, Notas, Obs.)
 # ===========================================================================
 async def _validar_bloque_docente(
     db: AsyncSession, docente_id: int, asignacion_id: int | None
@@ -1890,36 +1984,7 @@ async def portal_listar_notas_examen(
     ex = await db.get(Examen, examen_id)
     if ex is None or ex.docente_id != docente.id:
         raise HTTPException(status_code=404, detail="Examen no encontrado.")
-
-    stmt_est = (
-        select(Estudiante)
-        .where(Estudiante.docente_id == docente.id)
-        .order_by(Estudiante.apellidos.asc(), Estudiante.nombres.asc())
-    )
-    if ex.asignacion_id is not None:
-        stmt_est = stmt_est.where(Estudiante.asignacion_id == ex.asignacion_id)
-    alumnos = (await db.scalars(stmt_est)).all()
-    cals = (
-        await db.scalars(select(Calificacion).where(Calificacion.examen_id == ex.id))
-    ).all()
-    mapa = {c.estudiante_id: c for c in cals}
-
-    salida: list[schemas.CalificacionOut] = []
-    for est in alumnos:
-        c = mapa.get(est.id)
-        salida.append(
-            schemas.CalificacionOut(
-                id=c.id if c else None,
-                examen_id=ex.id,
-                estudiante_id=est.id,
-                numero_matricula=est.numero_matricula,
-                estudiante_nombre=est.nombre_completo,
-                estudiante_grado=est.grado,
-                nota=float(c.nota) if c else None,
-                created_at=c.created_at if c else None,
-            )
-        )
-    return salida
+    return await _notas_examen_out(db, ex)
 
 
 @router.put("/api/portal/examenes/{examen_id}/notas")

@@ -99,13 +99,13 @@
   }
 
   .nav-pill {
-    @apply whitespace-nowrap rounded-full px-4 py-2 text-sm font-semibold text-slate-500
-           transition hover:bg-white hover:text-slate-900 dark:text-slate-400
+    @apply whitespace-nowrap rounded-full px-4 py-2 text-sm font-semibold text-slate-600
+           transition hover:bg-emerald-100 hover:text-emerald-700 dark:text-slate-400
            dark:hover:bg-slate-800 dark:hover:text-white;
   }
   .nav-pill-active {
-    @apply bg-slate-900 text-white shadow-sm hover:bg-slate-900 hover:text-white
-           dark:bg-emerald-600 dark:text-white dark:hover:bg-emerald-600;
+    @apply bg-emerald-600 text-white shadow-sm hover:bg-emerald-700 hover:text-white
+           dark:bg-emerald-600 dark:text-white dark:hover:bg-emerald-700;
   }
 
   .stat {

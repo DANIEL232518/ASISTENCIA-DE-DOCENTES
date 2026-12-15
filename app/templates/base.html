@@ -15,11 +15,10 @@
     <link rel="apple-touch-icon" href="/static/img/icon-192.png" />
     <link rel="stylesheet" href="/static/css/tailwind.css?v={{ asset_v }}" />
     <script>
-      // Tema antes del primer render para evitar destellos (FOUC)
+      // Tema claro (verde) por defecto; el oscuro solo si el usuario lo eligió.
       (function () {
         try {
-          var t = localStorage.getItem('tema');
-          if (t === 'dark' || (!t && window.matchMedia('(prefers-color-scheme: dark)').matches)) {
+          if (localStorage.getItem('tema') === 'dark') {
             document.documentElement.classList.add('dark');
           }
         } catch (e) {}
