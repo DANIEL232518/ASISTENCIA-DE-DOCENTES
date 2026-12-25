@@ -1,16 +1,13 @@
-# See https://docs.fly.io/launch/continuous-deployment-with-github-actions
-
-name: Fly Deploy
+# Despliegue manual legado para Fly.io (producción principal corre en Hetzner)
+name: Fly Deploy (Manual)
 on:
-  push:
-    branches:
-      - main
-      - master
+  workflow_dispatch:
+
 jobs:
   deploy:
     name: Deploy app
     runs-on: ubuntu-latest
-    concurrency: deploy-group    # optional: ensure only one action runs at a time
+    concurrency: deploy-group
     steps:
       - uses: actions/checkout@v4
       - uses: superfly/flyctl-actions/setup-flyctl@master

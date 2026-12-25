@@ -15,7 +15,7 @@ Ejemplo: tarifa S/ 12/h, evento de 1 hora y 20 minutos de tardanza
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, time
 from decimal import ROUND_HALF_UP, Decimal
 from math import ceil
 from typing import Any
@@ -29,10 +29,11 @@ def _dinero(valor: Decimal) -> Decimal:
     return valor.quantize(_CENTAVO, rounding=ROUND_HALF_UP)
 
 
-def duracion_minutos(evento: Any) -> int:
-    """Minutos que dura el bloque horario (el fin siempre es posterior al inicio)."""
+def duracion_minutos(evento: Any, hora_fin_efectiva: time | None = None) -> int:
+    """Minutos que dura el bloque horario usando hora_fin_efectiva si existe."""
+    fin_ref = hora_fin_efectiva or evento.hora_fin
     inicio = evento.hora_inicio.hour * 60 + evento.hora_inicio.minute
-    fin = evento.hora_fin.hour * 60 + evento.hora_fin.minute
+    fin = fin_ref.hour * 60 + fin_ref.minute
     return max(0, fin - inicio)
 
 
@@ -64,13 +65,19 @@ class PagoCalculado:
         return _dinero(self.descuento / self.bruto * Decimal(100))
 
 
-def calcular_pago(tarifa_por_hora: float | None, evento: Any, hora_real: datetime) -> PagoCalculado:
+def calcular_pago(
+    tarifa_por_hora: float | None,
+    evento: Any,
+    hora_real: datetime,
+    hora_fin_efectiva: time | None = None,
+) -> PagoCalculado:
     """Calcula el pago de una asistencia concreta.
 
     ``tarifa_por_hora`` se interpreta en soles por cada hora de clase.
+    Si ``hora_fin_efectiva`` está presente, reemplaza a ``evento.hora_fin``.
     """
     tarifa = Decimal(str(tarifa_por_hora or 0))
-    duracion = duracion_minutos(evento)
+    duracion = duracion_minutos(evento, hora_fin_efectiva=hora_fin_efectiva)
     tardanza = minutos_de_tardanza(hora_real, evento)
     tolerancia = int(getattr(evento, "tolerancia_minutos", 0) or 0)
 

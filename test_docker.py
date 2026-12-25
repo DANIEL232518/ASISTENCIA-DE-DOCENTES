@@ -86,6 +86,13 @@ async def main():
             # Salud y páginas
             r = await c.get("/api/health")
             check("health", r.status_code == 200, str(r.status_code))
+            check(
+                "cabeceras de seguridad HTTP",
+                r.headers.get("x-content-type-options") == "nosniff"
+                and r.headers.get("x-frame-options") == "SAMEORIGIN"
+                and "camera=(self)" in (r.headers.get("permissions-policy") or ""),
+                str(dict(r.headers))[:120],
+            )
             r = await c.get("/")
             check("GET / panel", r.status_code == 200 and "Control de asistencia" in r.text, str(r.status_code))
             r = await c.get("/login")
@@ -243,6 +250,31 @@ async def main():
                 check("bruto 12 x 2h = 24", abs(res["bruto"] - 24) < 0.01, str(res["bruto"]))
                 check("descuento 12 x 30/60 = 6", 5.9 <= res["descuento"] <= 6.2, str(res["descuento"]))
 
+            # Ajuste de hora_fin_efectiva (1h de 2h) y recálculo exacto
+            if aid:
+                mitad_fin = (hoy + timedelta(minutes=30)).strftime("%H:%M:00")
+                r = await c.patch(
+                    f"/api/asistencias/{aid}/hora-fin",
+                    headers=H,
+                    json={"hora_fin_efectiva": mitad_fin, "motivo_ajuste": "Turno parcial 1h"},
+                )
+                check(
+                    "ajustar hora_fin_efectiva -> 200",
+                    r.status_code == 200 and r.json()["motivo_ajuste"] == "Turno parcial 1h",
+                    r.text[:120],
+                )
+                res_aj = await resumen_pago(c, H, did)
+                check(
+                    "pago recalculado con hora_fin_efectiva (bruto 12)",
+                    res_aj is not None and abs(res_aj["bruto"] - 12) < 0.01,
+                    str(res_aj["bruto"] if res_aj else "sin fila"),
+                )
+                await c.patch(
+                    f"/api/asistencias/{aid}/hora-fin",
+                    headers=H,
+                    json={"hora_fin_efectiva": None, "motivo_ajuste": ""},
+                )
+
             # Invariante global: la base no debe acumular docentes sin tarifa
             r = await c.get("/api/pagos", headers=H)
             if r.status_code == 200:
@@ -259,6 +291,13 @@ async def main():
             res = await resumen_pago(c, H, did)
             check("tras pagar: pendiente 0", res is not None and abs(res["pendiente"]) < 0.01,
                   str(res["pendiente"] if res else "sin fila"))
+            if aid:
+                r_bloq = await c.patch(
+                    f"/api/asistencias/{aid}/hora-fin",
+                    headers=H,
+                    json={"hora_fin_efectiva": (hoy + timedelta(minutes=30)).strftime("%H:%M:00")},
+                )
+                check("bloquear ajuste hora_fin si ya está pagada -> 409", r_bloq.status_code == 409, str(r_bloq.status_code))
             # El monto pagado queda congelado: cambiar la tarifa después no lo reescribe
             neto_pagado = res["pagado"] if res else None
             if pid:

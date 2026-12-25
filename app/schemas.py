@@ -15,6 +15,7 @@ VigenciaQR = Literal["VIGENTE", "GRACIA", "CADUCADO"]
 Nivel = Literal["PRIMARIA", "SECUNDARIA"]
 Programa = Literal["MATEMATICAS", "NEUROKIDS"]
 SemaforoVacante = Literal["VERDE", "AMBAR", "ROJO"]
+DiasAsistencia = Literal["LMV", "MJS", "LUN_SAB"]
 
 GRADOS_VALIDOS: dict[str, tuple[str, ...]] = {
     "PRIMARIA": (
@@ -248,12 +249,27 @@ class EscaneoIn(BaseModel):
     evento_id: Optional[int] = None
 
 
+class AsistenciaHoraFinIn(BaseModel):
+    hora_fin_efectiva: Optional[time] = None
+    motivo_ajuste: str = Field(default="", max_length=200)
+
+    @field_validator("motivo_ajuste", mode="before")
+    @classmethod
+    def _limpiar_motivo(cls, v):
+        return " ".join(str(v or "").split())
+
+
 class AsistenciaOut(ORMModel):
     id: int
     evento_id: int
     docente_id: int
     hora_escaneo_real: datetime
     hora_computable: time
+    hora_fin_efectiva: Optional[time] = None
+    motivo_ajuste: str = ""
+    evento_hora_inicio: Optional[time] = None
+    evento_hora_fin: Optional[time] = None
+    pagado: bool = False
     estado: Estado
     n_llegada: int = 0
     fecha: date
@@ -329,6 +345,8 @@ class PagoDetalleOut(BaseModel):
     evento_titulo: str
     hora_inicio: time
     hora_fin: time
+    hora_fin_efectiva: Optional[time] = None
+    motivo_ajuste: str = ""
     duracion_minutos: int
     tolerancia_minutos: int
     hora_escaneo_real: datetime
@@ -451,9 +469,9 @@ class ModuloOut(ORMModel):
 
 class AsignacionCreate(BaseModel):
     docente_id: int = Field(gt=0)
-    modulo_id: int = Field(gt=0)
+    modulo_id: Optional[int] = Field(default=None, gt=0)
     horario_id: int = Field(gt=0)
-    programa: Optional[Programa] = None
+    programa: Programa = "MATEMATICAS"
     capacidad_maxima: int = Field(default=20, ge=1, le=200)
     activo: bool = True
 
@@ -471,7 +489,7 @@ class AsignacionOut(ORMModel):
     id: int
     docente_id: int
     docente_nombre: str = ""
-    modulo_id: int
+    modulo_id: Optional[int] = None
     modulo_nombre: str = ""
     programa: Programa = "MATEMATICAS"
     nivel: Nivel = "PRIMARIA"
@@ -484,6 +502,10 @@ class AsignacionOut(ORMModel):
     capacidad_maxima: int
     matriculados_actuales: int = 0
     vacantes_disponibles: int = 0
+    ocupacion_lmv: int = 0
+    ocupacion_mjs: int = 0
+    vacantes_lmv: int = 0
+    vacantes_mjs: int = 0
     semaforo: SemaforoVacante = "VERDE"
     activo: bool
 
@@ -503,11 +525,17 @@ class EstudianteBase(BaseModel):
     saldo: Decimal = Field(default=Decimal("0.00"), ge=0, le=1000000)
     apoderado_nombre: str = Field(default="", max_length=160)
     apoderado_telefono: str = Field(default="", max_length=40)
+    apoderado_2_nombre: Optional[str] = Field(default="", max_length=150)
+    telefono_apoderado_2: Optional[str] = Field(default="", max_length=30)
     fecha_comienzo: date
     fecha_finalizacion: date
     docente_id: Optional[int] = Field(default=None, gt=0)
     asignacion_id: Optional[int] = Field(default=None, gt=0)
     genera_acta_recojo: Optional[bool] = None
+    dias_asistencia: DiasAsistencia = "LMV"
+    es_avance_doble: bool = False
+    horario_extra_id: Optional[int] = Field(default=None, gt=0)
+    dias_horario_extra: Optional[DiasAsistencia] = None
 
     @field_validator("numero_matricula", mode="before")
     @classmethod
@@ -517,9 +545,18 @@ class EstudianteBase(BaseModel):
             return v or None
         return v
 
-    @field_validator("nombres", "apellidos", "grado", "apoderado_nombre", "apoderado_telefono")
+    @field_validator(
+        "nombres",
+        "apellidos",
+        "grado",
+        "apoderado_nombre",
+        "apoderado_telefono",
+        "apoderado_2_nombre",
+        "telefono_apoderado_2",
+        mode="before",
+    )
     @classmethod
-    def _texto_limpio(cls, v: str) -> str:
+    def _texto_limpio(cls, v) -> str:
         return " ".join(str(v or "").split())
 
     @model_validator(mode="after")
@@ -552,12 +589,18 @@ class EstudianteUpdate(BaseModel):
     saldo: Optional[Decimal] = Field(default=None, ge=0, le=1000000)
     apoderado_nombre: Optional[str] = Field(default=None, max_length=160)
     apoderado_telefono: Optional[str] = Field(default=None, max_length=40)
+    apoderado_2_nombre: Optional[str] = Field(default=None, max_length=150)
+    telefono_apoderado_2: Optional[str] = Field(default=None, max_length=30)
     fecha_comienzo: Optional[date] = None
     fecha_finalizacion: Optional[date] = None
     docente_id: Optional[int] = Field(default=None, gt=0)
     asignacion_id: Optional[int] = Field(default=None, gt=0)
     qr_activo: Optional[bool] = None
     genera_acta_recojo: Optional[bool] = None
+    dias_asistencia: Optional[DiasAsistencia] = None
+    es_avance_doble: Optional[bool] = None
+    horario_extra_id: Optional[int] = Field(default=None, gt=0)
+    dias_horario_extra: Optional[DiasAsistencia] = None
 
     @field_validator("numero_matricula", mode="before")
     @classmethod
@@ -582,6 +625,8 @@ class EstudianteOut(ORMModel):
     saldo: float
     apoderado_nombre: str
     apoderado_telefono: str
+    apoderado_2_nombre: str = ""
+    telefono_apoderado_2: str = ""
     fecha_comienzo: date
     fecha_finalizacion: date
     docente_id: Optional[int] = None
@@ -592,6 +637,11 @@ class EstudianteOut(ORMModel):
     qr_token: str
     qr_activo: bool
     genera_acta_recojo: bool = False
+    dias_asistencia: DiasAsistencia = "LMV"
+    es_avance_doble: bool = False
+    horario_extra_id: Optional[int] = None
+    horario_extra_texto: str = ""
+    dias_horario_extra: Optional[DiasAsistencia] = None
     estado_vigencia: VigenciaQR
     dias_gracia_restantes: Optional[int] = None
     permite_escaneo: bool
@@ -618,6 +668,11 @@ class EstudiantePortalOut(ORMModel):
     horario_texto: str = "Sin horario"
     qr_token: str
     qr_activo: bool
+    dias_asistencia: DiasAsistencia = "LMV"
+    es_avance_doble: bool = False
+    horario_extra_id: Optional[int] = None
+    horario_extra_texto: str = ""
+    dias_horario_extra: Optional[DiasAsistencia] = None
     estado_vigencia: VigenciaQR
     dias_gracia_restantes: Optional[int] = None
     permite_escaneo: bool
@@ -642,6 +697,11 @@ class EstudianteScannerOut(ORMModel):
     horario_texto: str = "Sin horario"
     qr_token: str
     qr_activo: bool
+    dias_asistencia: DiasAsistencia = "LMV"
+    es_avance_doble: bool = False
+    horario_extra_id: Optional[int] = None
+    horario_extra_texto: str = ""
+    dias_horario_extra: Optional[DiasAsistencia] = None
     estado_vigencia: VigenciaQR
     dias_gracia_restantes: Optional[int] = None
     permite_escaneo: bool
@@ -654,6 +714,7 @@ class EscaneoEstudianteIn(BaseModel):
     qr_token: str = Field(min_length=4, max_length=120)
     estado: Literal["PRESENTE", "TARDANZA"] = "PRESENTE"
     asignacion_id: Optional[int] = Field(default=None, gt=0)
+    horario_id: Optional[int] = Field(default=None, gt=0)
 
 
 class AsistenciaEstudianteManualIn(BaseModel):
@@ -661,6 +722,16 @@ class AsistenciaEstudianteManualIn(BaseModel):
     fecha: Optional[date] = None
     estado: EstadoEstudiante = "PRESENTE"
     asignacion_id: Optional[int] = Field(default=None, gt=0)
+    horario_id: Optional[int] = Field(default=None, gt=0)
+    es_recuperacion: bool = False
+
+
+class LlamarListaMarcarIn(BaseModel):
+    estudiante_id: int = Field(gt=0)
+    horario_id: int = Field(gt=0)
+    fecha: Optional[date] = None
+    estado: EstadoEstudiante = "PRESENTE"
+    es_recuperacion: bool = False
 
 
 class AsistenciaEstudianteOut(ORMModel):
@@ -673,8 +744,13 @@ class AsistenciaEstudianteOut(ORMModel):
     docente_id: Optional[int] = None
     docente_nombre: str = ""
     asignacion_id: Optional[int] = None
+    horario_id: Optional[int] = None
     modulo_nombre: str = ""
     horario_texto: str = ""
+    registrado_por_id: Optional[int] = None
+    registrado_por_rol: str = ""
+    registrado_por_nombre: str = ""
+    es_recuperacion: bool = False
     fecha: date
     hora_escaneo: Optional[time] = None
     estado: EstadoEstudiante

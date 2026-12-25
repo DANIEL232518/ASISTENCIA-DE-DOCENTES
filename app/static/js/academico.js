@@ -75,15 +75,36 @@
     }
     if ($('#modTituloCard')) {
       $('#modTituloCard').textContent = esNeuro
-        ? 'Módulos de Neurokids (Primaria)'
+        ? 'Módulos de Neurokids (Primaria · opcional)'
         : 'Módulos de Matemáticas (Primaria y Secundaria)';
+    }
+    if ($('#btnNuevaAsignacion')) {
+      $('#btnNuevaAsignacion').textContent = esNeuro
+        ? 'Asignar coach a horario'
+        : 'Asignar docente a módulo';
+    }
+    const lblVacDoc = $('label[for="vacFiltroDocente"]');
+    if (lblVacDoc) lblVacDoc.textContent = esNeuro ? 'Coach' : 'Docente';
+    const lblEstDoc = $('label[for="estFiltroDocente"]');
+    if (lblEstDoc) lblEstDoc.textContent = esNeuro ? 'Coach asignado' : 'Docente asignado';
+
+    if ($('#btnTabProgExamenes')) $('#btnTabProgExamenes').hidden = esNeuro;
+    if ($('#btnTabProgLlamarLista')) $('#btnTabProgLlamarLista').hidden = esNeuro;
+    if (esNeuro && ['examenes', 'llamar-lista'].includes(acadState.subtabPrograma)) {
+      acadState.subtabPrograma = 'estudiantes';
     }
 
     const sub = acadState.subtabPrograma;
     if ($('#panelProgEstudiantes')) $('#panelProgEstudiantes').hidden = sub !== 'estudiantes';
     if ($('#panelProgVacantes')) $('#panelProgVacantes').hidden = sub !== 'vacantes';
     if ($('#panelProgExamenes')) $('#panelProgExamenes').hidden = sub !== 'examenes';
-    [['#btnTabProgEstudiantes', 'estudiantes'], ['#btnTabProgVacantes', 'vacantes'], ['#btnTabProgExamenes', 'examenes']].forEach(
+    if ($('#panelProgLlamarLista')) $('#panelProgLlamarLista').hidden = sub !== 'llamar-lista';
+    [
+      ['#btnTabProgEstudiantes', 'estudiantes'],
+      ['#btnTabProgVacantes', 'vacantes'],
+      ['#btnTabProgExamenes', 'examenes'],
+      ['#btnTabProgLlamarLista', 'llamar-lista'],
+    ].forEach(
       ([sel, nombre]) => {
         const boton = $(sel);
         if (boton) boton.className = sub === nombre ? 'btn-primary text-xs' : 'btn-soft text-xs';
@@ -97,10 +118,14 @@
   }
 
   async function cambiarSubtabPrograma(subtab) {
-    acadState.subtabPrograma = ['vacantes', 'examenes'].includes(subtab) ? subtab : 'estudiantes';
+    const esNeuro = acadState.programaActivo === 'NEUROKIDS';
+    let destino = ['vacantes', 'examenes', 'llamar-lista'].includes(subtab) ? subtab : 'estudiantes';
+    if (esNeuro && ['examenes', 'llamar-lista'].includes(destino)) destino = 'estudiantes';
+    acadState.subtabPrograma = destino;
     aplicarProgramaUI();
     if (acadState.subtabPrograma === 'vacantes') await cargarVacantes();
     else if (acadState.subtabPrograma === 'examenes') await cargarExamenesDireccion();
+    else if (acadState.subtabPrograma === 'llamar-lista') await cargarLlamarListaDireccion();
     else await cargarEstudiantes();
   }
 
@@ -119,6 +144,24 @@
   function abrirActaEstudiante(id) {
     const qToken = encodeURIComponent(TOKEN || '');
     window.open(`/api/estudiantes/${id}/acta-compromiso?access_token=${qToken}`, '_blank', 'noopener');
+  }
+
+  const ETIQ_DIAS = { LMV: 'L-M-V', MJS: 'M-J-S', LUN_SAB: 'Lun–Sáb' };
+
+  function badgeDiasHorarioHTML(e) {
+    const diasTxt = ETIQ_DIAS[e.dias_asistencia || 'LMV'] || 'L-M-V';
+    const horTxt = e.horario_texto || '';
+    const extraTxt = e.horario_extra_texto
+      ? ` + ${ETIQ_DIAS[e.dias_horario_extra || e.dias_asistencia || 'LMV'] || ''} · ${e.horario_extra_texto}`
+      : '';
+    const dobleBadge = e.es_avance_doble
+      ? '<span class="badge bg-indigo-100 text-indigo-800 dark:bg-indigo-900/50 dark:text-indigo-200">Avance Doble</span>'
+      : '';
+    return `<div class="mt-0.5 flex flex-wrap items-center gap-1">
+      <span class="badge-neutral">${esc(diasTxt)}${horTxt ? ` · ${esc(horTxt)}` : ''}</span>
+      ${dobleBadge}
+      ${extraTxt ? `<span class="text-[11px] font-semibold text-indigo-600 dark:text-indigo-300">${esc(extraTxt)}</span>` : ''}
+    </div>`;
   }
 
   function badgeVigenciaHTML(item) {
@@ -273,13 +316,13 @@
               </div>
               <p class="truncate text-base font-bold text-slate-900 dark:text-white">${esc(a.modulo_nombre)}</p>
               <p class="text-xs font-semibold text-emerald-600 dark:text-emerald-400">${esc(a.horario_nombre)} · ${esc(a.horario_texto)}</p>
-              <p class="mt-0.5 truncate text-xs text-slate-500 dark:text-slate-400">Docente: ${esc(a.docente_nombre)}</p>
+              <p class="mt-0.5 truncate text-xs text-slate-500 dark:text-slate-400">${a.programa === 'NEUROKIDS' ? 'Coach' : 'Docente'}: ${esc(a.docente_nombre)}</p>
             </div>
             <span class="${badgeCls}">${estadoTxt}</span>
           </div>
           <div class="mt-3">
             <div class="mb-1 flex justify-between text-xs font-semibold text-slate-600 dark:text-slate-300">
-              <span>${a.matriculados_actuales} / ${a.capacidad_maxima} alumnos</span>
+              <span>${a.matriculados_actuales} / ${a.capacidad_maxima} alumnos (LMV: ${a.ocupacion_lmv ?? a.matriculados_actuales} · MJS: ${a.ocupacion_mjs ?? a.matriculados_actuales})</span>
               <span>${pct}%</span>
             </div>
             <div class="h-2.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
@@ -459,6 +502,15 @@
     abrirModal('modalModulo');
   }
 
+  function sincronizarProgramaAsignacion() {
+    const prog = $('#asigPrograma') ? $('#asigPrograma').value : acadState.programaActivo;
+    const esNeuro = prog === 'NEUROKIDS';
+    if ($('#asigModuloWrap')) $('#asigModuloWrap').hidden = esNeuro;
+    if ($('#asigModulo')) $('#asigModulo').required = !esNeuro;
+    const lblDoc = $('label[for="asigDocente"]');
+    if (lblDoc) lblDoc.textContent = esNeuro ? 'Coach' : 'Docente';
+  }
+
   async function abrirFormAsignacion(id = null) {
     await llenarSelectDocentesEstudiantes();
     const prog = acadState.programaActivo;
@@ -486,18 +538,21 @@
     if (id) {
       const a = acadState.asignaciones.find((x) => x.id === id);
       if (a) {
-        $('#modalAsigTitulo').textContent = 'Editar asignación';
+        if ($('#asigPrograma')) $('#asigPrograma').value = a.programa || prog;
+        $('#modalAsigTitulo').textContent = a.programa === 'NEUROKIDS' ? 'Editar asignación de coach' : 'Editar asignación';
         $('#asigDocente').value = String(a.docente_id);
-        $('#asigModulo').value = String(a.modulo_id);
+        $('#asigModulo').value = a.modulo_id ? String(a.modulo_id) : '';
         $('#asigHorario').value = String(a.horario_id);
         $('#asigCapacidad').value = a.capacidad_maxima;
         $('#asigActivo').checked = !!a.activo;
       }
     } else {
-      $('#modalAsigTitulo').textContent = 'Asignar docente a módulo y horario';
+      if ($('#asigPrograma')) $('#asigPrograma').value = prog;
+      $('#modalAsigTitulo').textContent = prog === 'NEUROKIDS' ? 'Asignar coach a horario' : 'Asignar docente a módulo y horario';
       $('#asigCapacidad').value = 20;
       $('#asigActivo').checked = true;
     }
+    sincronizarProgramaAsignacion();
     abrirModal('modalAsignacion');
   }
 
@@ -642,15 +697,35 @@
         </td>
         <td class="td">
           <p class="text-xs font-medium text-slate-800 dark:text-slate-200">${esc(e.apoderado_nombre || '—')}</p>
-          <p class="text-[11px] text-slate-500 dark:text-slate-400">${esc(e.apoderado_telefono || '')}</p>
+          ${
+            e.apoderado_telefono
+              ? `<p class="text-[11px] text-slate-500 dark:text-slate-400">
+                   <a href="tel:${esc(e.apoderado_telefono)}" class="hover:underline">${esc(e.apoderado_telefono)}</a>
+                   · <a href="https://wa.me/${encodeURIComponent(e.apoderado_telefono.replace(/\\D/g, ''))}" target="_blank" rel="noopener" class="text-emerald-600 hover:underline dark:text-emerald-400">WA</a>
+                 </p>`
+              : ''
+          }
+          ${
+            e.telefono_apoderado_2 || e.apoderado_2_nombre
+              ? `<p class="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                   Resp. 2: ${esc(e.apoderado_2_nombre || '')}
+                   ${
+                     e.telefono_apoderado_2
+                       ? `<a href="tel:${esc(e.telefono_apoderado_2)}" class="hover:underline">${esc(e.telefono_apoderado_2)}</a> · <a href="https://wa.me/${encodeURIComponent(e.telefono_apoderado_2.replace(/\\D/g, ''))}" target="_blank" rel="noopener" class="text-emerald-600 hover:underline dark:text-emerald-400">WA</a>`
+                       : ''
+                   }
+                 </p>`
+              : ''
+          }
         </td>
         <td class="td whitespace-nowrap text-xs">
           <p class="font-medium text-emerald-600 dark:text-emerald-400">Adelanto: ${soles(e.adelanto)}</p>
           <p class="font-bold ${Number(e.saldo) > 0 ? 'text-amber-600 dark:text-amber-400' : 'text-slate-400'}">Saldo: ${soles(e.saldo)}</p>
         </td>
         <td class="td text-xs">
-          <p class="font-semibold text-slate-800 dark:text-slate-100">${esc(e.modulo_nombre || 'Sin módulo')} · ${esc(e.horario_texto || '')}</p>
-          <p class="text-[11px] text-slate-500 dark:text-slate-400">${esc(e.docente_nombre || 'Sin asignar')}</p>
+          <p class="font-semibold text-slate-800 dark:text-slate-100">${esc(e.modulo_nombre || 'Sin módulo')}</p>
+          ${badgeDiasHorarioHTML(e)}
+          <p class="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">${e.programa === 'NEUROKIDS' ? 'Coach' : 'Docente'}: ${esc(e.docente_nombre || 'Sin asignar')}</p>
         </td>
         <td class="td whitespace-nowrap text-xs">
           <p>${fechaCorta(e.fecha_comienzo)}</p>
@@ -703,6 +778,35 @@
     });
   }
 
+  async function llenarHorariosExtraSelect(horarioExtraActual = null) {
+    if (!acadState.horarios.length) {
+      try {
+        acadState.horarios = await api('/api/horarios');
+      } catch (_) {}
+    }
+    const sel = $('#estHorarioExtra');
+    if (!sel) return;
+    sel.innerHTML =
+      '<option value="">Sin segundo turno</option>' +
+      acadState.horarios
+        .filter((h) => h.activo)
+        .map((h) => `<option value="${h.id}">${esc(h.nombre)} · ${esc(h.rango_texto)}</option>`)
+        .join('');
+    if (horarioExtraActual) sel.value = String(horarioExtraActual);
+    if ($('#estDiasExtraWrap')) $('#estDiasExtraWrap').hidden = !sel.value;
+  }
+
+  function sincronizarAvanceDobleForm() {
+    const dias = $('#estDiasAsistencia')?.value || 'LMV';
+    const extra = $('#estHorarioExtra')?.value || '';
+    if ($('#estDiasExtraWrap')) $('#estDiasExtraWrap').hidden = !extra;
+    if ($('#estAvanceDoble')) {
+      if (dias === 'LUN_SAB' || !!extra) {
+        $('#estAvanceDoble').checked = true;
+      }
+    }
+  }
+
   async function abrirFormEstudiante(
     id = null,
     presetAsignacionId = null,
@@ -718,6 +822,10 @@
     let grado = '';
     let asigId = presetAsignacionId || null;
     let generaActa = false;
+    let diasAsist = 'LMV';
+    let esAvanceDoble = false;
+    let horarioExtraId = null;
+    let diasExtra = 'LMV';
 
     if (id) {
       const e = acadState.estudiantes.find((x) => x.id === id);
@@ -727,6 +835,10 @@
         grado = e.grado || '';
         asigId = e.asignacion_id || null;
         generaActa = !!e.genera_acta_recojo;
+        diasAsist = e.dias_asistencia || 'LMV';
+        esAvanceDoble = !!e.es_avance_doble;
+        horarioExtraId = e.horario_extra_id || null;
+        diasExtra = e.dias_horario_extra || 'LMV';
         $('#modalEstudianteTitulo').textContent = `Editar a ${e.nombre_completo}`;
         $('#estMatricula').value = e.numero_matricula || '';
         $('#estNombres').value = e.nombres || '';
@@ -736,6 +848,8 @@
         $('#estSaldo').value = Number(e.saldo || 0).toFixed(2);
         $('#estApoderado').value = e.apoderado_nombre || '';
         $('#estApoderadoTel').value = e.apoderado_telefono || '';
+        if ($('#estApoderado2')) $('#estApoderado2').value = e.apoderado_2_nombre || '';
+        if ($('#estApoderadoTel2')) $('#estApoderadoTel2').value = e.telefono_apoderado_2 || '';
         $('#estFechaInicio').value = e.fecha_comienzo;
         $('#estFechaFin').value = e.fecha_finalizacion;
       }
@@ -752,7 +866,14 @@
     $('#estNivel').value = nivel;
     sincronizarProgramaEstudiante(programa, grado);
     $('#estAsignacion').dataset.originalId = asigId ? String(asigId) : '';
-    await llenarSelectAsignacionesMatricula(nivel, asigId, programa);
+    await Promise.all([
+      llenarSelectAsignacionesMatricula(nivel, asigId, programa),
+      llenarHorariosExtraSelect(horarioExtraId),
+    ]);
+    if ($('#estDiasAsistencia')) $('#estDiasAsistencia').value = diasAsist;
+    if ($('#estDiasExtra')) $('#estDiasExtra').value = diasExtra;
+    if ($('#estAvanceDoble')) $('#estAvanceDoble').checked = esAvanceDoble;
+    sincronizarAvanceDobleForm();
     if (id) {
       if ($('#estGeneraActa')) $('#estGeneraActa').checked = generaActa;
       actualizarCheckActaPorAsignacion(true);
@@ -824,7 +945,8 @@
   /* ------------------------------------------------------------------ */
   async function cargarBloquesPortal() {
     const data = await api('/api/portal/bloques');
-    acadState.portalBloques = data.bloques || [];
+    const todos = data.bloques || [];
+    acadState.portalBloques = todos.filter((b) => String(b.programa || 'MATEMATICAS').toUpperCase() === 'MATEMATICAS');
     const sel = $('#portalBloqueSelect');
     const badge = $('#portalBloqueBadge');
     if (!sel) return;
@@ -834,15 +956,17 @@
       ? acadState.portalBloques
           .map(
             (b) =>
-              `<option value="${b.id}">[${nombrePrograma(b.programa)}] ${esc(b.modulo_nombre)} | ${esc(b.horario_texto)} (${b.matriculados_actuales} activos)</option>`
+              `<option value="${b.id}">[Matemáticas] ${esc(b.modulo_nombre)} | ${esc(b.horario_texto)} (${b.matriculados_actuales} activos)</option>`
           )
-          .join('') + '<option value="">Todos mis bloques</option>'
-      : '<option value="">Todos mis alumnos</option>';
+          .join('') + '<option value="">Todos mis bloques de Matemáticas</option>'
+      : '<option value="">Sin bloques de Matemáticas</option>';
 
     if (prev !== undefined && prev !== '' && acadState.portalBloques.some((b) => String(b.id) === String(prev))) {
       sel.value = String(prev);
-    } else if (data.bloque_actual_id) {
+    } else if (data.bloque_actual_id && acadState.portalBloques.some((b) => String(b.id) === String(data.bloque_actual_id))) {
       sel.value = String(data.bloque_actual_id);
+    } else if (acadState.portalBloques.length) {
+      sel.value = String(acadState.portalBloques[0].id);
     } else {
       sel.value = '';
     }
@@ -851,8 +975,8 @@
     const activo = acadState.portalBloques.find((b) => String(b.id) === String(sel.value));
     if (badge) {
       badge.textContent = activo
-        ? `${nombrePrograma(activo.programa)} · ${activo.nivel} · Aforo ${activo.matriculados_actuales}/${activo.capacidad_maxima}`
-        : `${acadState.portalBloques.length} bloque(s) asignado(s)`;
+        ? `Matemáticas · ${activo.nivel} · Aforo ${activo.matriculados_actuales}/${activo.capacidad_maxima}`
+        : `${acadState.portalBloques.length} bloque(s) de Matemáticas (Neurokids solo gestiona matrículas)`;
     }
   }
 
@@ -884,64 +1008,11 @@
     });
   }
 
-  function pintarChecklistNeurokids(alumnos) {
+  function pintarChecklistNeurokids() {
     const card = $('#neurokidsListaCard');
     const body = $('#neurokidsListaBody');
-    if (!card || !body) return;
-    const activo = acadState.portalBloques.find((b) => String(b.id) === String(acadState.portalBloqueId));
-    const esNeuro =
-      (activo && activo.programa === 'NEUROKIDS') ||
-      (!activo && alumnos.length > 0 && alumnos.every((a) => a.programa === 'NEUROKIDS'));
-    card.hidden = !esNeuro || alumnos.length === 0;
-    if (card.hidden) {
-      body.innerHTML = '';
-      return;
-    }
-
-    body.innerHTML = alumnos
-      .map((a) => {
-        const hoy = a.asistencia_hoy || '';
-        const btnCls = (estVal, base) =>
-          hoy === estVal
-            ? estVal === 'FALTA'
-              ? 'rounded-lg bg-rose-600 px-2.5 py-1.5 text-xs font-bold text-white'
-              : estVal === 'TARDANZA'
-              ? 'rounded-lg bg-amber-500 px-2.5 py-1.5 text-xs font-bold text-white'
-              : 'rounded-lg bg-emerald-600 px-2.5 py-1.5 text-xs font-bold text-white'
-            : base;
-        return `
-        <div class="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5">
-          <div class="min-w-0 flex-1">
-            <div class="flex flex-wrap items-center gap-1.5">
-              <span class="truncate text-sm font-bold text-slate-900 dark:text-white">${esc(a.nombre_completo)}</span>
-              ${badgeVigenciaHTML(a)}
-            </div>
-            <p class="text-xs text-slate-500 dark:text-slate-400">
-              ${esc(a.numero_matricula)} · ${esc(a.grado)}${a.modulo_nombre ? ' · ' + esc(a.modulo_nombre) : ''}
-            </p>
-          </div>
-          <div class="flex flex-wrap items-center gap-1.5">
-            <button type="button" class="${btnCls('PRESENTE', 'btn-soft !px-2.5 !py-1.5 text-xs')}"
-                    data-nk-asist="${a.id}" data-estado="PRESENTE" ${!a.permite_escaneo ? 'disabled' : ''}>Presente</button>
-            <button type="button" class="${btnCls('TARDANZA', 'btn-soft !px-2.5 !py-1.5 text-xs')}"
-                    data-nk-asist="${a.id}" data-estado="TARDANZA" ${!a.permite_escaneo ? 'disabled' : ''}>Tardanza</button>
-            <button type="button" class="${btnCls('FALTA', 'btn-soft !px-2.5 !py-1.5 text-xs !text-rose-600')}"
-                    data-nk-asist="${a.id}" data-estado="FALTA">Falta</button>
-            <button type="button" class="btn-soft !px-2.5 !py-1.5 text-xs" data-nk-obs="${a.id}">Obs. (${a.total_observaciones || 0})</button>
-          </div>
-        </div>`;
-      })
-      .join('');
-
-    $$('[data-nk-asist]', body).forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const est = acadState.portalAlumnos.find((x) => x.id === Number(btn.dataset.nkAsist));
-        if (est) solicitarConfirmacionManual(est, btn.dataset.estado);
-      });
-    });
-    $$('[data-nk-obs]', body).forEach((btn) => {
-      btn.addEventListener('click', () => abrirDetalleAlumno(Number(btn.dataset.nkObs)));
-    });
+    if (card) card.hidden = true;
+    if (body) body.innerHTML = '';
   }
 
   async function cargarPortalAlumnos() {
@@ -1569,12 +1640,73 @@
     abrirModal('modalExamen');
   }
 
+  function textoWhatsAppAsistencia(data, horarioTexto, docenteNombre) {
+    const lista = data.alumnos || [];
+    const pres = lista.filter((x) => x.estado_hoy === 'PRESENTE').length;
+    const tard = lista.filter((x) => x.estado_hoy === 'TARDANZA').length;
+    const falt = lista.filter((x) => x.estado_hoy === 'FALTA').length;
+    const fechaTxt = fechaCorta(data.fecha);
+    const lineas = [
+      '*NEUROCIENCIAS — REPORTE DE ASISTENCIA*',
+      `Programa: Matemáticas | Horario: ${horarioTexto} (${ETIQ_DIAS[data.grupo_dia] || data.grupo_dia})`,
+      `Fecha: ${fechaTxt} | Docente: ${docenteNombre}`,
+      `Resumen: ${pres} Presentes | ${tard} Tardanzas | ${falt} Faltas`,
+      '',
+    ];
+    lista.forEach((a) => {
+      const ico = a.estado_hoy === 'PRESENTE' ? '✅' : a.estado_hoy === 'TARDANZA' ? '⏰' : a.estado_hoy === 'FALTA' ? '❌' : '•';
+      const est = a.estado_hoy === 'PRESENTE' ? 'Presente' : a.estado_hoy === 'TARDANZA' ? 'Tardanza' : a.estado_hoy === 'FALTA' ? 'Falta' : 'Sin marcar';
+      lineas.push(`${ico} ${a.nombre_completo} — ${est}`);
+    });
+    return lineas.join('\n');
+  }
+
+  function textoWhatsAppNotas(ex, notas) {
+    const fechaTxt = fechaCorta(ex.fecha_evaluacion);
+    const horTxt = ex.horario_texto || 'General';
+    const docTxt = ex.docente_nombre || (USER && USER.nombre) || 'Docente';
+    const lineas = [
+      '*NEUROCIENCIAS — REPORTE DE NOTAS*',
+      `Examen: ${ex.titulo} | Fecha: ${fechaTxt}`,
+      `Programa: Matemáticas | Horario: ${horTxt} | Docente: ${docTxt}`,
+      '',
+    ];
+    (notas || []).forEach((n) => {
+      const val = n.nota !== null && n.nota !== undefined ? Number(n.nota).toFixed(1).replace(/\.0$/, '') : 'Sin nota';
+      lineas.push(`• ${n.estudiante_nombre}: ${val}`);
+    });
+    return lineas.join('\n');
+  }
+
+  async function copiarTextoPortapapeles(texto) {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(texto);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = texto;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        ta.remove();
+      }
+      toast('Texto copiado al portapapeles.', 'ok');
+    } catch {
+      toast('No se pudo copiar automáticamente.', 'warn');
+    }
+  }
+
+  function abrirWhatsAppTexto(texto) {
+    window.open(`https://wa.me/?text=${encodeURIComponent(texto)}`, '_blank', 'noopener');
+  }
+
   async function abrirNotasExamen(examenId) {
     const ex = acadState.examenes.find((x) => x.id === examenId);
     const notas = await api(`/api/portal/examenes/${examenId}/notas`);
     $('#notasExId').value = examenId;
     $('#notasExTitulo').textContent = ex ? ex.titulo : 'Calificaciones';
     $('#notasExSub').textContent = ex ? `Evaluación del ${fechaCorta(ex.fecha_evaluacion)}` : '';
+    acadState._portalNotasActual = { ex: ex || { id: examenId, titulo: 'Examen', fecha_evaluacion: hoyISO() }, notas };
 
     const tbody = $('#notasTablaBody');
     tbody.innerHTML = notas.length
@@ -1667,12 +1799,15 @@
     if (!ex) return;
     try {
       const notas = await api(`/api/academico/examenes/${examenId}/notas`);
+      acadState._dirNotasActual = { ex, notas };
       $('#exDirModalTitulo').textContent = ex.titulo;
       $('#exDirModalMeta').textContent = `${nombrePrograma(ex.programa)} · ${fechaCorta(ex.fecha_evaluacion)} · ${ex.docente_nombre}`;
       $('#exDirModalDesc').textContent = ex.descripcion || 'Sin descripción registrada.';
       const archivo = $('#exDirModalArchivo');
       archivo.hidden = !ex.archivo_url;
       archivo.href = ex.archivo_url || '#';
+      const esDirectora = USER && USER.rol === 'DIRECTORA';
+      if ($('#btnExDirGuardarNotas')) $('#btnExDirGuardarNotas').hidden = !esDirectora || !notas.length;
       $('#exDirNotasBody').innerHTML = notas.length
         ? notas
             .map(
@@ -1681,7 +1816,13 @@
             <td class="td font-mono text-xs">${esc(n.numero_matricula)}</td>
             <td class="td text-xs font-semibold">${esc(n.estudiante_nombre)}</td>
             <td class="td text-xs">${esc(n.estudiante_grado)}</td>
-            <td class="td text-right text-xs font-bold">${n.nota !== null && n.nota !== undefined ? Number(n.nota).toFixed(2) : '—'}</td>
+            <td class="td text-right text-xs font-bold">${
+              esDirectora
+                ? `<input type="number" step="0.01" min="0" max="100" class="input !py-1 text-right font-mono text-xs" data-dir-nota-est="${n.estudiante_id}" value="${n.nota !== null && n.nota !== undefined ? Number(n.nota).toFixed(2) : ''}" placeholder="—" />`
+                : n.nota !== null && n.nota !== undefined
+                ? Number(n.nota).toFixed(2)
+                : '—'
+            }</td>
           </tr>`
             )
             .join('')
@@ -1690,6 +1831,207 @@
     } catch (err) {
       toast(err.message, 'error');
     }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Llamar Lista compartido (Dirección, Secretaría y Coachs)            */
+  /* ------------------------------------------------------------------ */
+  async function cargarYRenderizarLlamarLista(cfg) {
+    const fechaEl = $(cfg.fechaSel);
+    const horEl = $(cfg.horarioSel);
+    const diaEl = $(cfg.diaSel);
+    const bodyEl = $(cfg.bodySel);
+    const vacioEl = $(cfg.vacioSel);
+    const resumenEl = cfg.resumenSel ? $(cfg.resumenSel) : null;
+    const recupEl = $(cfg.recupSel);
+
+    if (fechaEl && !fechaEl.value) fechaEl.value = hoyISO();
+    const docEl = cfg.docenteSel ? $(cfg.docenteSel) : null;
+    const asigEl = cfg.asignacionSel ? $(cfg.asignacionSel) : null;
+    const params = new URLSearchParams({
+      programa: 'MATEMATICAS',
+      fecha: fechaEl ? fechaEl.value : hoyISO(),
+    });
+    if (horEl && horEl.value) params.set('horario_id', horEl.value);
+    if (docEl && docEl.value) params.set('docente_id', docEl.value);
+    if (asigEl && asigEl.value) params.set('asignacion_id', asigEl.value);
+
+    const data = await api(`/api/academico/llamar-lista?${params.toString()}`);
+    cfg._lastData = data;
+    cfg._lastParams = params;
+    if (diaEl) diaEl.textContent = `${data.dia_semana} (${ETIQ_DIAS[data.grupo_dia] || data.grupo_dia})`;
+
+    if (docEl) {
+      const prevD = docEl.value;
+      docEl.innerHTML =
+        '<option value="">Todos los docentes</option>' +
+        (data.docentes || []).map((d) => `<option value="${d.id}">${esc(d.nombre_completo)}</option>`).join('');
+      if (prevD) docEl.value = prevD;
+    }
+    if (asigEl) {
+      const prevA = asigEl.value;
+      asigEl.innerHTML =
+        '<option value="">Todos los bloques</option>' +
+        (data.asignaciones || []).map((a) => `<option value="${a.id}">${esc(a.etiqueta)}</option>`).join('');
+      if (prevA) asigEl.value = prevA;
+    }
+
+    if (horEl) {
+      const prev = horEl.value || String(data.horario_id || '');
+      horEl.innerHTML = (data.horarios || [])
+        .map((h) => `<option value="${h.id}">${esc(h.nombre)} · ${esc(h.rango_texto)}</option>`)
+        .join('');
+      if (prev && (data.horarios || []).some((h) => String(h.id) === prev)) horEl.value = prev;
+      else if (data.horario_id) horEl.value = String(data.horario_id);
+    }
+
+    if (recupEl) {
+      recupEl.innerHTML =
+        '<option value="">Selecciona un alumno de otro día/turno...</option>' +
+        (data.otros_alumnos || [])
+          .map(
+            (o) =>
+              `<option value="${o.id}">${esc(o.nombre_completo)} (${esc(o.grado)} · ${esc(
+                ETIQ_DIAS[o.dias_asistencia] || o.dias_asistencia
+              )} · ${esc(o.horario_texto)})</option>`
+          )
+          .join('');
+    }
+
+    const lista = data.alumnos || [];
+    if (vacioEl) vacioEl.hidden = lista.length > 0;
+    if (resumenEl) {
+      const presentes = lista.filter((x) => x.estado_hoy === 'PRESENTE' || x.estado_hoy === 'TARDANZA').length;
+      resumenEl.textContent = `${lista.length} alumno(s) en turno · ${presentes} marcado(s)`;
+    }
+
+    const marcar = async (estudianteId, estado, esRecuperacion = false) => {
+      try {
+        await api('/api/academico/llamar-lista/marcar', {
+          method: 'POST',
+          body: {
+            estudiante_id: Number(estudianteId),
+            horario_id: Number(horEl ? horEl.value : data.horario_id),
+            fecha: fechaEl ? fechaEl.value : hoyISO(),
+            estado,
+            es_recuperacion: !!esRecuperacion,
+          },
+        });
+        toast(`Asistencia (${estado}) registrada.`, 'ok');
+        await cargarYRenderizarLlamarLista(cfg);
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    };
+
+    if (bodyEl) {
+      bodyEl.innerHTML = lista
+        .map((a) => {
+          const estHoy = a.estado_hoy || '';
+          const btnCls = (val, base) =>
+            estHoy === val
+              ? val === 'FALTA'
+                ? 'rounded-lg bg-rose-600 px-2.5 py-1.5 text-xs font-bold text-white'
+                : val === 'TARDANZA'
+                ? 'rounded-lg bg-amber-500 px-2.5 py-1.5 text-xs font-bold text-white'
+                : 'rounded-lg bg-emerald-600 px-2.5 py-1.5 text-xs font-bold text-white'
+              : base;
+          return `
+          <div class="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+            <div class="min-w-0 flex-1">
+              <div class="flex flex-wrap items-center gap-1.5">
+                <span class="text-sm font-bold text-slate-900 dark:text-white">${esc(a.nombre_completo)}</span>
+                ${badgeVigenciaHTML(a)}
+                ${a.es_recuperacion ? '<span class="badge-tardanza">Recuperación</span>' : ''}
+                <span class="badge-neutral">Semana: ${a.asistencias_semana}/${a.meta_semana}</span>
+              </div>
+              <p class="text-xs text-slate-500 dark:text-slate-400">
+                ${esc(a.nivel)} · ${esc(a.grado)}${a.modulo_nombre ? ' · ' + esc(a.modulo_nombre) : ''}
+              </p>
+              ${badgeDiasHorarioHTML(a)}
+              ${
+                a.registrado_por_nombre
+                  ? `<p class="mt-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">Registrado por: ${esc(
+                      a.registrado_por_nombre
+                    )}${a.hora_escaneo ? ' · ' + esc(a.hora_escaneo) : ''}</p>`
+                  : ''
+              }
+            </div>
+            <div class="flex flex-wrap items-center gap-1.5">
+              <button type="button" class="${btnCls('PRESENTE', 'btn-soft !px-2.5 !py-1.5 text-xs')}"
+                      data-ll-id="${a.id}" data-ll-est="PRESENTE" data-ll-recup="${a.es_recuperacion ? '1' : '0'}" ${!a.permite_escaneo ? 'disabled' : ''}>Presente</button>
+              <button type="button" class="${btnCls('TARDANZA', 'btn-soft !px-2.5 !py-1.5 text-xs')}"
+                      data-ll-id="${a.id}" data-ll-est="TARDANZA" data-ll-recup="${a.es_recuperacion ? '1' : '0'}" ${!a.permite_escaneo ? 'disabled' : ''}>Tardanza</button>
+              <button type="button" class="${btnCls('FALTA', 'btn-soft !px-2.5 !py-1.5 text-xs !text-rose-600')}"
+                      data-ll-id="${a.id}" data-ll-est="FALTA" data-ll-recup="${a.es_recuperacion ? '1' : '0'}">Falta</button>
+            </div>
+          </div>`;
+        })
+        .join('');
+
+      $$('[data-ll-id]', bodyEl).forEach((btn) => {
+        btn.addEventListener('click', () =>
+          marcar(btn.dataset.llId, btn.dataset.llEst, btn.dataset.llRecup === '1')
+        );
+      });
+    }
+    cfg._marcar = marcar;
+  }
+
+  const CFG_LL_DIRECCION = {
+    programa: () => 'MATEMATICAS',
+    fechaSel: '#llFecha',
+    diaSel: '#llDiaLabel',
+    horarioSel: '#llHorario',
+    docenteSel: '#llDocente',
+    asignacionSel: '#llAsignacion',
+    recupSel: '#llRecupSelect',
+    bodySel: '#llListaBody',
+    vacioSel: '#llVacio',
+    resumenSel: '#llResumenLista',
+  };
+
+  const CFG_LL_PORTAL = {
+    programa: () => 'MATEMATICAS',
+    fechaSel: '#ptFecha',
+    diaSel: '#ptDiaLabel',
+    horarioSel: '#ptHorario',
+    recupSel: '#ptRecupSelect',
+    bodySel: '#ptListaBody',
+    vacioSel: '#ptVacio',
+    resumenSel: null,
+  };
+
+  function compartirLlamarLista(cfg, modo) {
+    const data = cfg._lastData;
+    if (!data) {
+      toast('Carga primero la lista del turno.', 'warn');
+      return;
+    }
+    const horSel = $(cfg.horarioSel);
+    const horOpt = horSel && horSel.selectedOptions && horSel.selectedOptions[0] ? horSel.selectedOptions[0].textContent : 'Turno';
+    const docSel = cfg.docenteSel ? $(cfg.docenteSel) : null;
+    const docTxt = docSel && docSel.value && docSel.selectedOptions[0]
+      ? `Prof. ${docSel.selectedOptions[0].textContent}`
+      : (USER && USER.rol === 'DOCENTE' ? `Prof. ${USER.nombre}` : 'Todos los docentes');
+    if (modo === 'pdf') {
+      const p = new URLSearchParams(cfg._lastParams ? cfg._lastParams.toString() : '');
+      p.set('autoprint', '1');
+      p.set('access_token', TOKEN || '');
+      window.open(`/api/academico/asistencias/imprimible?${p.toString()}`, '_blank', 'noopener');
+      return;
+    }
+    const txt = textoWhatsAppAsistencia(data, horOpt, docTxt);
+    if (modo === 'wa') abrirWhatsAppTexto(txt);
+    else copiarTextoPortapapeles(txt);
+  }
+
+  async function cargarLlamarListaDireccion() {
+    await cargarYRenderizarLlamarLista(CFG_LL_DIRECCION);
+  }
+
+  async function cargarLlamarListaPortalTurnos() {
+    await cargarYRenderizarLlamarLista(CFG_LL_PORTAL);
   }
 
   /* ------------------------------------------------------------------ */
@@ -1710,6 +2052,9 @@
     }
     if ($('#btnTabProgExamenes')) {
       $('#btnTabProgExamenes').addEventListener('click', () => cambiarSubtabPrograma('examenes'));
+    }
+    if ($('#btnTabProgLlamarLista')) {
+      $('#btnTabProgLlamarLista').addEventListener('click', () => cambiarSubtabPrograma('llamar-lista'));
     }
 
     // Filtros del listado de exámenes para Dirección
@@ -1778,13 +2123,19 @@
       });
     }
 
+    if ($('#asigPrograma')) {
+      $('#asigPrograma').addEventListener('change', sincronizarProgramaAsignacion);
+    }
     if ($('#formAsignacion')) {
       $('#formAsignacion').addEventListener('submit', async (ev) => {
         ev.preventDefault();
         const id = $('#asigId').value;
+        const programa = $('#asigPrograma') ? $('#asigPrograma').value : acadState.programaActivo;
+        const modVal = $('#asigModulo') ? $('#asigModulo').value : '';
         const payload = {
+          programa,
           docente_id: Number($('#asigDocente').value),
-          modulo_id: Number($('#asigModulo').value),
+          modulo_id: programa === 'NEUROKIDS' ? (modVal ? Number(modVal) : null) : Number(modVal),
           horario_id: Number($('#asigHorario').value),
           capacidad_maxima: Number($('#asigCapacidad').value || 20),
           activo: $('#asigActivo').checked,
@@ -1829,6 +2180,12 @@
         verificarVacanteSeleccionada($('#estAsignacion').dataset.originalId || null);
         actualizarCheckActaPorAsignacion(false);
       });
+    }
+    if ($('#estDiasAsistencia')) {
+      $('#estDiasAsistencia').addEventListener('change', sincronizarAvanceDobleForm);
+    }
+    if ($('#estHorarioExtra')) {
+      $('#estHorarioExtra').addEventListener('change', sincronizarAvanceDobleForm);
     }
     if ($('#btnNuevoEstudiante')) {
       $('#btnNuevoEstudiante').addEventListener('click', () => abrirFormEstudiante(null));
@@ -1888,6 +2245,7 @@
         }
         const edadVal = $('#estEdad').value;
         const matVal = $('#estMatricula').value.trim().toUpperCase();
+        const horExtraVal = $('#estHorarioExtra') ? $('#estHorarioExtra').value : '';
         const payload = {
           numero_matricula: matVal || null,
           programa,
@@ -1900,10 +2258,16 @@
           saldo: Number($('#estSaldo').value || 0),
           apoderado_nombre: $('#estApoderado').value.trim(),
           apoderado_telefono: $('#estApoderadoTel').value.trim(),
+          apoderado_2_nombre: $('#estApoderado2') ? $('#estApoderado2').value.trim() : '',
+          telefono_apoderado_2: $('#estApoderadoTel2') ? $('#estApoderadoTel2').value.trim() : '',
           fecha_comienzo: $('#estFechaInicio').value,
           fecha_finalizacion: $('#estFechaFin').value,
           asignacion_id: asigVal ? Number(asigVal) : null,
           genera_acta_recojo: $('#estGeneraActa') ? $('#estGeneraActa').checked : false,
+          dias_asistencia: $('#estDiasAsistencia') ? $('#estDiasAsistencia').value : 'LMV',
+          es_avance_doble: $('#estAvanceDoble') ? $('#estAvanceDoble').checked : false,
+          horario_extra_id: horExtraVal ? Number(horExtraVal) : null,
+          dias_horario_extra: horExtraVal && $('#estDiasExtra') ? $('#estDiasExtra').value : null,
         };
         try {
           if (id) {
@@ -2094,6 +2458,97 @@
         } catch (err) {
           toast(err.message, 'error');
         }
+      });
+    }
+
+    // Llamar Lista compartido (Dirección / Secretaría)
+    ['#llFecha', '#llHorario', '#llDocente', '#llAsignacion'].forEach((sel) => {
+      if ($(sel)) $(sel).addEventListener('change', () => cargarLlamarListaDireccion());
+    });
+    if ($('#btnLlWhatsApp')) $('#btnLlWhatsApp').addEventListener('click', () => compartirLlamarLista(CFG_LL_DIRECCION, 'wa'));
+    if ($('#btnLlCopiar')) $('#btnLlCopiar').addEventListener('click', () => compartirLlamarLista(CFG_LL_DIRECCION, 'copy'));
+    if ($('#btnLlPdf')) $('#btnLlPdf').addEventListener('click', () => compartirLlamarLista(CFG_LL_DIRECCION, 'pdf'));
+
+    // Compartir notas y guardar notas (Dirección y Portal Docente)
+    if ($('#btnExDirGuardarNotas')) {
+      $('#btnExDirGuardarNotas').addEventListener('click', async () => {
+        const cur = acadState._dirNotasActual;
+        if (!cur || !cur.ex) return;
+        const notas = $$('[data-dir-nota-est]', $('#exDirNotasBody'))
+          .filter((inp) => inp.value !== '')
+          .map((inp) => ({ estudiante_id: Number(inp.dataset.dirNotaEst), nota: Number(inp.value) }));
+        try {
+          const res = await api(`/api/academico/examenes/${cur.ex.id}/notas`, { method: 'PUT', body: { notas } });
+          toast(res.mensaje || 'Notas guardadas.', 'ok');
+          const nuevas = await api(`/api/academico/examenes/${cur.ex.id}/notas`);
+          acadState._dirNotasActual.notas = nuevas;
+          cargarExamenesDireccion();
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      });
+    }
+    const compartirNotasModal = (srcKey, modo) => {
+      const cur = acadState[srcKey];
+      if (!cur || !cur.ex) return;
+      if (modo === 'pdf') {
+        const qToken = encodeURIComponent(TOKEN || '');
+        window.open(`/api/academico/examenes/${cur.ex.id}/imprimible?autoprint=1&access_token=${qToken}`, '_blank', 'noopener');
+        return;
+      }
+      const txt = textoWhatsAppNotas(cur.ex, cur.notas);
+      if (modo === 'wa') abrirWhatsAppTexto(txt);
+      else copiarTextoPortapapeles(txt);
+    };
+    if ($('#btnExDirWhatsApp')) $('#btnExDirWhatsApp').addEventListener('click', () => compartirNotasModal('_dirNotasActual', 'wa'));
+    if ($('#btnExDirCopiar')) $('#btnExDirCopiar').addEventListener('click', () => compartirNotasModal('_dirNotasActual', 'copy'));
+    if ($('#btnExDirPdf')) $('#btnExDirPdf').addEventListener('click', () => compartirNotasModal('_dirNotasActual', 'pdf'));
+    if ($('#btnPortalNotasWhatsApp')) $('#btnPortalNotasWhatsApp').addEventListener('click', () => compartirNotasModal('_portalNotasActual', 'wa'));
+    if ($('#btnPortalNotasCopiar')) $('#btnPortalNotasCopiar').addEventListener('click', () => compartirNotasModal('_portalNotasActual', 'copy'));
+    if ($('#btnPortalNotasPdf')) $('#btnPortalNotasPdf').addEventListener('click', () => compartirNotasModal('_portalNotasActual', 'pdf'));
+
+    if ($('#btnPtWhatsApp')) $('#btnPtWhatsApp').addEventListener('click', () => compartirLlamarLista(CFG_LL_PORTAL, 'wa'));
+    if ($('#btnPtCopiar')) $('#btnPtCopiar').addEventListener('click', () => compartirLlamarLista(CFG_LL_PORTAL, 'copy'));
+    if ($('#btnPtPdf')) $('#btnPtPdf').addEventListener('click', () => compartirLlamarLista(CFG_LL_PORTAL, 'pdf'));
+    if ($('#btnLlAgregarRecup') && $('#llRecupBox')) {
+      $('#btnLlAgregarRecup').addEventListener('click', () => {
+        $('#llRecupBox').hidden = !$('#llRecupBox').hidden;
+      });
+    }
+    if ($('#btnLlRecupMarcar')) {
+      $('#btnLlRecupMarcar').addEventListener('click', () => {
+        const estId = $('#llRecupSelect')?.value;
+        if (!estId) {
+          toast('Selecciona un alumno para registrar recuperación.', 'warn');
+          return;
+        }
+        if (CFG_LL_DIRECCION._marcar) CFG_LL_DIRECCION._marcar(estId, 'PRESENTE', true);
+      });
+    }
+
+    // Llamar Lista por Turnos (Coachs en Portal Docente)
+    if ($('#btnPortalLlamarTurnos') && $('#panelPortalTurnos')) {
+      $('#btnPortalLlamarTurnos').addEventListener('click', async () => {
+        $('#panelPortalTurnos').hidden = false;
+        await cargarLlamarListaPortalTurnos();
+      });
+    }
+    if ($('#btnPortalTurnosCerrar') && $('#panelPortalTurnos')) {
+      $('#btnPortalTurnosCerrar').addEventListener('click', () => {
+        $('#panelPortalTurnos').hidden = true;
+      });
+    }
+    ['#ptPrograma', '#ptFecha', '#ptHorario'].forEach((sel) => {
+      if ($(sel)) $(sel).addEventListener('change', () => cargarLlamarListaPortalTurnos());
+    });
+    if ($('#btnPtRecupMarcar')) {
+      $('#btnPtRecupMarcar').addEventListener('click', () => {
+        const estId = $('#ptRecupSelect')?.value;
+        if (!estId) {
+          toast('Selecciona un alumno para registrar recuperación.', 'warn');
+          return;
+        }
+        if (CFG_LL_PORTAL._marcar) CFG_LL_PORTAL._marcar(estId, 'PRESENTE', true);
       });
     }
   }

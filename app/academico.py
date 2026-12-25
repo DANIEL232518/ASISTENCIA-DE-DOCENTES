@@ -17,11 +17,13 @@ from fastapi.templating import Jinja2Templates
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import joinedload
 from starlette.concurrency import run_in_threadpool
 
 from . import schemas, utils_excel, utils_qr
 from .auth import (
     get_usuario_actual,
+    requiere_cualquier_usuario,
     requiere_direccion_o_admin,
     requiere_directora,
     requiere_docente,
@@ -29,6 +31,9 @@ from .auth import (
 from .database import get_db
 from .models import (
     DIAS_GRACIA_ESTUDIANTE,
+    DIAS_LMV,
+    DIAS_LUN_SAB,
+    DIAS_MJS,
     ESTADO_EST_FALTA,
     ESTADO_EST_PRESENTE,
     ESTADO_EST_TARDANZA,
@@ -37,6 +42,8 @@ from .models import (
     NIVEL_SECUNDARIA,
     PROGRAMA_MATEMATICAS,
     PROGRAMA_NEUROKIDS,
+    ROL_ADMIN,
+    ROL_DIRECTORA,
     ROL_DOCENTE,
     VIGENCIA_CADUCADO,
     VIGENCIA_GRACIA,
@@ -58,6 +65,33 @@ TZ = ZoneInfo(os.getenv("TZ_NAME", "America/Lima"))
 BASE_DIR = Path(__file__).resolve().parent
 EXAMENES_UPLOAD_DIR = BASE_DIR / "static" / "uploads" / "examenes"
 templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
+
+MSG_NEUROKIDS_SOLO_MATRICULA = (
+    "El programa Neurokids solo gestiona matrículas; no registra asistencias ni exámenes de alumnos."
+)
+
+
+def _asegurar_programa_matematicas(programa: str | None) -> None:
+    if (programa or PROGRAMA_MATEMATICAS).strip().upper() == PROGRAMA_NEUROKIDS:
+        raise HTTPException(status_code=422, detail=MSG_NEUROKIDS_SOLO_MATRICULA)
+
+
+def _firma_archivo_valida(ext: str, cabecera: bytes) -> bool:
+    """Verifica la firma mágica real del archivo subido para evitar ejecutables renombrados."""
+    if ext == ".pdf":
+        return cabecera.startswith(b"%PDF-")
+    if ext in {".xlsx", ".docx"}:
+        return cabecera.startswith(b"PK\x03\x04")
+    if ext == ".doc":
+        return cabecera.startswith(b"\xd0\xcf\x11\xe0")
+    if ext == ".png":
+        return cabecera.startswith(b"\x89PNG\r\n\x1a\n")
+    if ext in {".jpg", ".jpeg"}:
+        return cabecera.startswith(b"\xff\xd8\xff")
+    if ext == ".webp":
+        return len(cabecera) >= 12 and cabecera[:4] == b"RIFF" and cabecera[8:12] == b"WEBP"
+    return False
+
 
 router = APIRouter(tags=["academico"])
 
@@ -105,30 +139,102 @@ async def sincronizar_vigencia_estudiantes(db: AsyncSession) -> int:
 # ---------------------------------------------------------------------------
 # Helpers de Vacantes en Vivo y Serializadores
 # ---------------------------------------------------------------------------
+def _grupos_de_dias(dias: str | None) -> tuple[bool, bool]:
+    d = (dias or DIAS_LMV).upper()
+    if d == DIAS_LUN_SAB:
+        return True, True
+    if d == DIAS_MJS:
+        return False, True
+    return True, False
+
+
+async def _contar_ocupacion_asignaciones(
+    db: AsyncSession, asignaciones: list[AsignacionDocente], fecha_ref: date | None = None
+) -> dict[int, tuple[int, int]]:
+    """Calcula (ocupacion_lmv, ocupacion_mjs) por asignación considerando LUN_SAB y horario_extra_id."""
+    if not asignaciones:
+        return {}
+    ref = fecha_ref or hoy_lima()
+    asig_ids = {a.id for a in asignaciones}
+    hor_ids = {a.horario_id for a in asignaciones}
+
+    estudiantes = (
+        await db.scalars(
+            select(Estudiante).where(
+                Estudiante.fecha_finalizacion >= ref,
+                Estudiante.qr_activo.is_(True),
+                or_(
+                    Estudiante.asignacion_id.in_(asig_ids),
+                    Estudiante.horario_extra_id.in_(hor_ids),
+                ),
+            )
+        )
+    ).all()
+
+    mapa: dict[int, list[int]] = {aid: [0, 0] for aid in asig_ids}
+    por_hor_prog: dict[tuple[int, str], list[AsignacionDocente]] = {}
+    for a in asignaciones:
+        por_hor_prog.setdefault((a.horario_id, a.programa or PROGRAMA_MATEMATICAS), []).append(a)
+
+    for est in estudiantes:
+        if est.asignacion_id in mapa:
+            lmv, mjs = _grupos_de_dias(est.dias_asistencia)
+            if lmv:
+                mapa[est.asignacion_id][0] += 1
+            if mjs:
+                mapa[est.asignacion_id][1] += 1
+
+        if est.horario_extra_id is not None:
+            cands = por_hor_prog.get(
+                (est.horario_extra_id, est.programa or PROGRAMA_MATEMATICAS), []
+            )
+            destino = None
+            for cand in cands:
+                if cand.docente_id == est.docente_id and cand.id != est.asignacion_id:
+                    destino = cand
+                    break
+            if destino is None:
+                for cand in cands:
+                    if cand.id != est.asignacion_id:
+                        destino = cand
+                        break
+            if destino is not None and destino.id in mapa:
+                lmv_e, mjs_e = _grupos_de_dias(est.dias_horario_extra or est.dias_asistencia)
+                if lmv_e:
+                    mapa[destino.id][0] += 1
+                if mjs_e:
+                    mapa[destino.id][1] += 1
+
+    return {aid: (vals[0], vals[1]) for aid, vals in mapa.items()}
+
+
 async def _contar_matriculados_activos(
     db: AsyncSession, asignacion_ids: list[int], fecha_ref: date | None = None
 ) -> dict[int, int]:
     """Un estudiante ocupa vacante solo si fecha_finalizacion >= hoy y qr_activo=True."""
     if not asignacion_ids:
         return {}
-    ref = fecha_ref or hoy_lima()
-    filas = (
-        await db.execute(
-            select(Estudiante.asignacion_id, func.count())
-            .where(
-                Estudiante.asignacion_id.in_(asignacion_ids),
-                Estudiante.fecha_finalizacion >= ref,
-                Estudiante.qr_activo.is_(True),
-            )
-            .group_by(Estudiante.asignacion_id)
-        )
+    asigs = (
+        await db.scalars(select(AsignacionDocente).where(AsignacionDocente.id.in_(asignacion_ids)))
     ).all()
-    return {int(aid): int(cnt) for aid, cnt in filas if aid is not None}
+    ocup = await _contar_ocupacion_asignaciones(db, list(asigs), fecha_ref)
+    return {aid: max(lmv, mjs) for aid, (lmv, mjs) in ocup.items()}
 
 
-def _asignacion_out(asig: AsignacionDocente, matriculados: int) -> schemas.AsignacionOut:
+def _asignacion_out(
+    asig: AsignacionDocente,
+    matriculados: int,
+    ocupacion_dias: tuple[int, int] | None = None,
+) -> schemas.AsignacionOut:
     capacidad = int(asig.capacidad_maxima or 0)
+    if ocupacion_dias is not None:
+        oc_lmv, oc_mjs = ocupacion_dias
+        matriculados = max(oc_lmv, oc_mjs)
+    else:
+        oc_lmv = oc_mjs = matriculados
     vacantes = max(0, capacidad - matriculados)
+    vac_lmv = max(0, capacidad - oc_lmv)
+    vac_mjs = max(0, capacidad - oc_mjs)
     if vacantes <= 0:
         semaforo = "ROJO"
     elif vacantes <= 3:
@@ -136,13 +242,20 @@ def _asignacion_out(asig: AsignacionDocente, matriculados: int) -> schemas.Asign
     else:
         semaforo = "VERDE"
 
+    prog = asig.programa or (asig.modulo.programa if asig.modulo else PROGRAMA_MATEMATICAS)
+    mod_nombre = (
+        asig.modulo.nombre
+        if asig.modulo
+        else ("Neurokids (Sin módulo)" if prog == PROGRAMA_NEUROKIDS else "Sin módulo")
+    )
+
     return schemas.AsignacionOut(
         id=asig.id,
         docente_id=asig.docente_id,
         docente_nombre=asig.docente.nombre_completo if asig.docente else "Sin docente",
         modulo_id=asig.modulo_id,
-        modulo_nombre=asig.modulo.nombre if asig.modulo else "Módulo",
-        programa=(asig.programa or (asig.modulo.programa if asig.modulo else PROGRAMA_MATEMATICAS)),  # type: ignore[arg-type]
+        modulo_nombre=mod_nombre,
+        programa=prog,  # type: ignore[arg-type]
         nivel=asig.modulo.nivel if asig.modulo else NIVEL_PRIMARIA,  # type: ignore[arg-type]
         horario_id=asig.horario_id,
         horario_nombre=asig.horario.nombre if asig.horario else "",
@@ -153,6 +266,10 @@ def _asignacion_out(asig: AsignacionDocente, matriculados: int) -> schemas.Asign
         capacidad_maxima=capacidad,
         matriculados_actuales=matriculados,
         vacantes_disponibles=vacantes,
+        ocupacion_lmv=oc_lmv,
+        ocupacion_mjs=oc_mjs,
+        vacantes_lmv=vac_lmv,
+        vacantes_mjs=vac_mjs,
         semaforo=semaforo,  # type: ignore[arg-type]
         activo=bool(asig.activo),
     )
@@ -164,6 +281,7 @@ async def _validar_cupo_asignacion(
     estudiante_actual: Estudiante | None = None,
     fecha_fin_objetivo: date | None = None,
     qr_activo_objetivo: bool = True,
+    dias_objetivo: str = DIAS_LMV,
 ) -> AsignacionDocente:
     asig = await db.get(AsignacionDocente, asignacion_id)
     if asig is None or not asig.activo:
@@ -179,18 +297,24 @@ async def _validar_cupo_asignacion(
     if not ocupara_cupo:
         return asig
 
-    ya_ocupa_aqui = bool(
+    ocup = await _contar_ocupacion_asignaciones(db, [asig], hoy_ref)
+    oc_lmv, oc_mjs = ocup.get(asig.id, (0, 0))
+    if (
         estudiante_actual is not None
         and estudiante_actual.asignacion_id == asignacion_id
         and estudiante_actual.fecha_finalizacion >= hoy_ref
         and estudiante_actual.qr_activo
-    )
-    if ya_ocupa_aqui:
-        return asig
+    ):
+        prev_lmv, prev_mjs = _grupos_de_dias(estudiante_actual.dias_asistencia)
+        if prev_lmv:
+            oc_lmv = max(0, oc_lmv - 1)
+        if prev_mjs:
+            oc_mjs = max(0, oc_mjs - 1)
 
-    conteo = await _contar_matriculados_activos(db, [asignacion_id], hoy_ref)
-    matriculados = conteo.get(asignacion_id, 0)
-    if matriculados >= asig.capacidad_maxima:
+    req_lmv, req_mjs = _grupos_de_dias(dias_objetivo)
+    if (req_lmv and oc_lmv >= asig.capacidad_maxima) or (
+        req_mjs and oc_mjs >= asig.capacidad_maxima
+    ):
         raise HTTPException(
             status_code=409,
             detail="No quedan vacantes disponibles en este módulo y horario",
@@ -214,6 +338,8 @@ def _estudiante_out(est: Estudiante, fecha_ref: date | None = None) -> schemas.E
         saldo=float(est.saldo or 0),
         apoderado_nombre=est.apoderado_nombre or "",
         apoderado_telefono=est.apoderado_telefono or "",
+        apoderado_2_nombre=est.apoderado_2_nombre or "",
+        telefono_apoderado_2=est.telefono_apoderado_2 or "",
         fecha_comienzo=est.fecha_comienzo,
         fecha_finalizacion=est.fecha_finalizacion,
         docente_id=est.docente_id,
@@ -224,6 +350,11 @@ def _estudiante_out(est: Estudiante, fecha_ref: date | None = None) -> schemas.E
         qr_token=est.qr_token,
         qr_activo=bool(est.qr_activo),
         genera_acta_recojo=bool(est.genera_acta_recojo),
+        dias_asistencia=(est.dias_asistencia or DIAS_LMV),  # type: ignore[arg-type]
+        es_avance_doble=bool(est.es_avance_doble or est.dias_asistencia == DIAS_LUN_SAB or est.horario_extra_id is not None),
+        horario_extra_id=est.horario_extra_id,
+        horario_extra_texto=est.horario_extra.rango_texto if est.horario_extra else "",
+        dias_horario_extra=est.dias_horario_extra,  # type: ignore[arg-type]
         estado_vigencia=vigencia,  # type: ignore[arg-type]
         dias_gracia_restantes=dias_restantes,
         permite_escaneo=permite,
@@ -251,16 +382,46 @@ def _estudiante_scanner_out(
         qr_token=est.qr_token,
         qr_activo=bool(est.qr_activo),
         genera_acta_recojo=bool(est.genera_acta_recojo),
+        dias_asistencia=(est.dias_asistencia or DIAS_LMV),  # type: ignore[arg-type]
+        es_avance_doble=bool(est.es_avance_doble or est.dias_asistencia == DIAS_LUN_SAB or est.horario_extra_id is not None),
+        horario_extra_id=est.horario_extra_id,
+        horario_extra_texto=est.horario_extra.rango_texto if est.horario_extra else "",
+        dias_horario_extra=est.dias_horario_extra,  # type: ignore[arg-type]
         estado_vigencia=vigencia,  # type: ignore[arg-type]
         dias_gracia_restantes=dias_restantes,
         permite_escaneo=permite,
     )
 
 
+async def _recargar_asistencia_est(db: AsyncSession, asist_id: int) -> AsistenciaEstudiante:
+    res = await db.scalar(
+        select(AsistenciaEstudiante)
+        .options(
+            joinedload(AsistenciaEstudiante.estudiante),
+            joinedload(AsistenciaEstudiante.docente),
+            joinedload(AsistenciaEstudiante.asignacion),
+            joinedload(AsistenciaEstudiante.horario),
+        )
+        .where(AsistenciaEstudiante.id == asist_id)
+    )
+    assert res is not None
+    return res
+
+
 def _asistencia_est_out(a: AsistenciaEstudiante) -> schemas.AsistenciaEstudianteOut:
     est = a.estudiante
     vigencia, dias_restantes, _ = evaluar_vigencia(est) if est else (VIGENCIA_VIGENTE, None, True)
     asig = a.asignacion or (est.asignacion if est else None)
+    hor_txt = (
+        a.horario.rango_texto
+        if a.horario
+        else (asig.horario.rango_texto if (asig and asig.horario) else "")
+    )
+    mod_txt = (
+        asig.modulo.nombre
+        if (asig and asig.modulo)
+        else ("Neurokids" if (est and est.programa == PROGRAMA_NEUROKIDS) else "")
+    )
     return schemas.AsistenciaEstudianteOut(
         id=a.id,
         estudiante_id=a.estudiante_id,
@@ -271,8 +432,13 @@ def _asistencia_est_out(a: AsistenciaEstudiante) -> schemas.AsistenciaEstudiante
         docente_id=a.docente_id,
         docente_nombre=a.docente.nombre_completo if a.docente else (est.docente_nombre if est else ""),
         asignacion_id=a.asignacion_id,
-        modulo_nombre=asig.modulo.nombre if (asig and asig.modulo) else "",
-        horario_texto=asig.horario.rango_texto if (asig and asig.horario) else "",
+        horario_id=a.horario_id or (asig.horario_id if asig else None),
+        modulo_nombre=mod_txt,
+        horario_texto=hor_txt,
+        registrado_por_id=a.registrado_por_id,
+        registrado_por_rol=a.registrado_por_rol or "",
+        registrado_por_nombre=a.registrado_por_nombre or "",
+        es_recuperacion=bool(a.es_recuperacion),
         fecha=a.fecha,
         hora_escaneo=a.hora_escaneo,
         estado=a.estado,  # type: ignore[arg-type]
@@ -497,7 +663,7 @@ async def _validar_cruce_docente(
     existentes = (await db.scalars(stmt)).all()
     for a in existentes:
         if a.horario_id == horario_id:
-            mod = a.modulo.nombre if a.modulo else "otro módulo"
+            mod = a.modulo.nombre if a.modulo else ("Neurokids" if a.programa == PROGRAMA_NEUROKIDS else "otro módulo")
             raise HTTPException(
                 status_code=409,
                 detail=f"El docente ya tiene asignado «{mod}» exactamente en este mismo horario ({horario.rango_texto}).",
@@ -505,7 +671,7 @@ async def _validar_cruce_docente(
         if a.horario and (
             horario.hora_inicio < a.horario.hora_fin and a.horario.hora_inicio < horario.hora_fin
         ):
-            mod = a.modulo.nombre if a.modulo else "otro módulo"
+            mod = a.modulo.nombre if a.modulo else ("Neurokids" if a.programa == PROGRAMA_NEUROKIDS else "otro módulo")
             raise HTTPException(
                 status_code=409,
                 detail=f"El horario {horario.rango_texto} se superpone con «{mod}» ({a.horario.rango_texto}) del mismo docente.",
@@ -538,8 +704,11 @@ async def listar_asignaciones(
         stmt = stmt.where(AsignacionDocente.activo.is_(True))
 
     filas = (await db.scalars(stmt)).all()
-    conteos = await _contar_matriculados_activos(db, [a.id for a in filas])
-    return [_asignacion_out(a, conteos.get(a.id, 0)) for a in filas]
+    ocup_mapa = await _contar_ocupacion_asignaciones(db, list(filas))
+    return [
+        _asignacion_out(a, max(ocup_mapa.get(a.id, (0, 0))), ocup_mapa.get(a.id, (0, 0)))
+        for a in filas
+    ]
 
 
 @router.post("/api/asignaciones", response_model=schemas.AsignacionOut, status_code=201)
@@ -551,14 +720,23 @@ async def crear_asignacion(
     doc = await db.get(Docente, datos.docente_id)
     if doc is None:
         raise HTTPException(status_code=404, detail="Docente no encontrado.")
-    mod = await db.get(Modulo, datos.modulo_id)
-    if mod is None:
-        raise HTTPException(status_code=404, detail="Módulo no encontrado.")
+
+    programa = datos.programa or PROGRAMA_MATEMATICAS
+    mod: Modulo | None = None
+    if datos.modulo_id is not None:
+        mod = await db.get(Modulo, datos.modulo_id)
+        if mod is None:
+            raise HTTPException(status_code=404, detail="Módulo no encontrado.")
+        programa = mod.programa or programa
+    elif programa != PROGRAMA_NEUROKIDS:
+        raise HTTPException(
+            status_code=422,
+            detail="En el programa Matemáticas es obligatorio seleccionar un módulo.",
+        )
 
     if datos.activo:
         await _validar_cruce_docente(db, datos.docente_id, datos.horario_id)
 
-    programa = mod.programa or datos.programa or PROGRAMA_MATEMATICAS
     asig = AsignacionDocente(
         docente_id=datos.docente_id,
         modulo_id=datos.modulo_id,
@@ -571,7 +749,7 @@ async def crear_asignacion(
     db.add(asig)
     await db.commit()
     await db.refresh(asig)
-    return _asignacion_out(asig, 0)
+    return _asignacion_out(asig, 0, (0, 0))
 
 
 @router.put("/api/asignaciones/{asignacion_id}", response_model=schemas.AsignacionOut)
@@ -591,10 +769,18 @@ async def editar_asignacion(
     nuevo_act = cambios.get("activo", asig.activo)
 
     if "modulo_id" in cambios:
-        mod = await db.get(Modulo, cambios["modulo_id"])
-        if mod is None:
-            raise HTTPException(status_code=404, detail="Módulo no encontrado.")
-        cambios["programa"] = mod.programa
+        if cambios["modulo_id"] is not None:
+            mod = await db.get(Modulo, cambios["modulo_id"])
+            if mod is None:
+                raise HTTPException(status_code=404, detail="Módulo no encontrado.")
+            cambios["programa"] = mod.programa
+        else:
+            prog_obj = cambios.get("programa", asig.programa or PROGRAMA_MATEMATICAS)
+            if prog_obj != PROGRAMA_NEUROKIDS:
+                raise HTTPException(
+                    status_code=422,
+                    detail="En el programa Matemáticas es obligatorio seleccionar un módulo.",
+                )
 
     if nuevo_act:
         await _validar_cruce_docente(db, nuevo_doc, nuevo_hor, ignorar_id=asig.id)
@@ -604,8 +790,9 @@ async def editar_asignacion(
     await db.commit()
     await db.refresh(asig)
 
-    conteo = await _contar_matriculados_activos(db, [asig.id])
-    return _asignacion_out(asig, conteo.get(asig.id, 0))
+    ocup_mapa = await _contar_ocupacion_asignaciones(db, [asig])
+    oc = ocup_mapa.get(asig.id, (0, 0))
+    return _asignacion_out(asig, max(oc), oc)
 
 
 @router.delete("/api/asignaciones/{asignacion_id}")
@@ -686,6 +873,7 @@ async def crear_estudiante(
             estudiante_actual=None,
             fecha_fin_objetivo=datos.fecha_finalizacion,
             qr_activo_objetivo=qr_activo,
+            dias_objetivo=datos.dias_asistencia,
         )
         docente_id = asig.docente_id
         programa = asig.programa or programa
@@ -699,6 +887,17 @@ async def crear_estudiante(
         doc = await db.get(Docente, docente_id)
         if doc is None:
             raise HTTPException(status_code=404, detail="El docente seleccionado no existe.")
+
+    if datos.horario_extra_id is not None:
+        hor_ex = await db.get(Horario, datos.horario_extra_id)
+        if hor_ex is None:
+            raise HTTPException(status_code=404, detail="El horario adicional seleccionado no existe.")
+
+    es_avance_doble = bool(
+        datos.es_avance_doble
+        or datos.dias_asistencia == DIAS_LUN_SAB
+        or datos.horario_extra_id is not None
+    )
 
     matricula = datos.numero_matricula or await _generar_numero_matricula(db)
     dup_mat = await db.scalar(
@@ -721,6 +920,8 @@ async def crear_estudiante(
         saldo=datos.saldo,
         apoderado_nombre=datos.apoderado_nombre,
         apoderado_telefono=datos.apoderado_telefono,
+        apoderado_2_nombre=datos.apoderado_2_nombre or "",
+        telefono_apoderado_2=datos.telefono_apoderado_2 or "",
         fecha_comienzo=datos.fecha_comienzo,
         fecha_finalizacion=datos.fecha_finalizacion,
         docente_id=docente_id,
@@ -728,6 +929,10 @@ async def crear_estudiante(
         qr_token=token,
         qr_activo=qr_activo,
         genera_acta_recojo=genera_acta,
+        dias_asistencia=datos.dias_asistencia,
+        es_avance_doble=es_avance_doble,
+        horario_extra_id=datos.horario_extra_id,
+        dias_horario_extra=datos.dias_horario_extra if datos.horario_extra_id else None,
         created_at=ahora_lima(),
     )
     db.add(est)
@@ -850,6 +1055,8 @@ async def importar_estudiantes_excel(
     contenido = await archivo.read()
     if len(contenido) > 5 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="El archivo Excel no debe superar 5 MB.")
+    if not _firma_archivo_valida(".xlsx", contenido[:16]):
+        raise HTTPException(status_code=400, detail="El archivo enviado no es un libro Excel (.xlsx) válido.")
 
     try:
         filas = await run_in_threadpool(utils_excel.leer_estudiantes_excel, contenido)
@@ -900,6 +1107,8 @@ async def importar_estudiantes_excel(
         saldo = _parse_decimal_excel(f.get("saldo"))
         apoderado_nombre = " ".join(str(f.get("apoderado_nombre") or "").split())
         apoderado_telefono = " ".join(str(f.get("apoderado_telefono") or "").split())
+        apoderado_2_nombre = " ".join(str(f.get("apoderado_2_nombre") or "").split())
+        telefono_apoderado_2 = " ".join(str(f.get("telefono_apoderado_2") or "").split())
         fecha_comienzo = _parse_fecha_excel(f.get("fecha_comienzo"), hoy_actual)
         fecha_finalizacion = _parse_fecha_excel(
             f.get("fecha_finalizacion"), fecha_comienzo + timedelta(days=30)
@@ -940,6 +1149,8 @@ async def importar_estudiantes_excel(
             existente.saldo = saldo
             existente.apoderado_nombre = apoderado_nombre
             existente.apoderado_telefono = apoderado_telefono
+            existente.apoderado_2_nombre = apoderado_2_nombre
+            existente.telefono_apoderado_2 = telefono_apoderado_2
             existente.fecha_comienzo = fecha_comienzo
             existente.fecha_finalizacion = fecha_finalizacion
             if docente_id is not None:
@@ -960,6 +1171,8 @@ async def importar_estudiantes_excel(
                 saldo=saldo,
                 apoderado_nombre=apoderado_nombre,
                 apoderado_telefono=apoderado_telefono,
+                apoderado_2_nombre=apoderado_2_nombre,
+                telefono_apoderado_2=telefono_apoderado_2,
                 fecha_comienzo=fecha_comienzo,
                 fecha_finalizacion=fecha_finalizacion,
                 docente_id=docente_id,
@@ -1040,6 +1253,7 @@ async def editar_estudiante(
     else:
         nuevo_qr_activo = cambios.get("qr_activo", est.qr_activo) and (f_fin >= limite)
 
+    dias_obj = cambios.get("dias_asistencia", est.dias_asistencia or DIAS_LMV)
     if "asignacion_id" in cambios and cambios["asignacion_id"] is not None:
         asig = await _validar_cupo_asignacion(
             db,
@@ -1047,6 +1261,7 @@ async def editar_estudiante(
             estudiante_actual=est,
             fecha_fin_objetivo=f_fin,
             qr_activo_objetivo=nuevo_qr_activo,
+            dias_objetivo=dias_obj,
         )
         cambios["docente_id"] = asig.docente_id
         nuevo_prog = asig.programa or nuevo_prog
@@ -1058,11 +1273,17 @@ async def editar_estudiante(
             estudiante_actual=est,
             fecha_fin_objetivo=f_fin,
             qr_activo_objetivo=nuevo_qr_activo,
+            dias_objetivo=dias_obj,
         )
     elif "docente_id" in cambios and cambios["docente_id"] is not None:
         doc = await db.get(Docente, cambios["docente_id"])
         if doc is None:
             raise HTTPException(status_code=404, detail="El docente seleccionado no existe.")
+
+    if "horario_extra_id" in cambios and cambios["horario_extra_id"] is not None:
+        hor_ex = await db.get(Horario, cambios["horario_extra_id"])
+        if hor_ex is None:
+            raise HTTPException(status_code=404, detail="El horario adicional seleccionado no existe.")
 
     if nuevo_prog == PROGRAMA_NEUROKIDS and nuevo_nivel != NIVEL_PRIMARIA:
         raise HTTPException(
@@ -1079,6 +1300,13 @@ async def editar_estudiante(
     for campo, valor in cambios.items():
         setattr(est, campo, valor)
     est.qr_activo = nuevo_qr_activo
+    if est.horario_extra_id is None:
+        est.dias_horario_extra = None
+    est.es_avance_doble = bool(
+        est.es_avance_doble
+        or est.dias_asistencia == DIAS_LUN_SAB
+        or est.horario_extra_id is not None
+    )
 
     await db.commit()
     await db.refresh(est)
@@ -1179,6 +1407,8 @@ async def acta_compromiso_estudiante(
             "hora_limite_recojo": hora_limite_recojo,
             "apoderado_nombre": est.apoderado_nombre or "Padre / Apoderado",
             "apoderado_telefono": est.apoderado_telefono or "No registrado",
+            "apoderado_2_nombre": est.apoderado_2_nombre or "",
+            "telefono_apoderado_2": est.telefono_apoderado_2 or "",
             "fecha_matricula": est.created_at.strftime("%d/%m/%Y") if est.created_at else hoy_lima().strftime("%d/%m/%Y"),
             "fecha_emision": hoy_lima().strftime("%d/%m/%Y"),
         },
@@ -1230,11 +1460,9 @@ async def listar_examenes_direccion(
     db: AsyncSession = Depends(get_db),
     _u: Usuario = Depends(requiere_direccion_o_admin),
 ) -> list[schemas.ExamenDireccionOut]:
-    """Todos los exámenes que los docentes publicaron, para impresión en Dirección.
-
-    La lista es de solo lectura: el alta/edición sigue siendo competencia del
-    docente en su portal. Aquí solo se consulta, se filtra y se imprime.
-    """
+    """Todos los exámenes de Matemáticas que los docentes publicaron, para Dirección."""
+    if programa:
+        _asegurar_programa_matematicas(programa)
     stmt = select(Examen).order_by(Examen.fecha_evaluacion.desc(), Examen.id.desc())
     if desde:
         stmt = stmt.where(Examen.fecha_evaluacion >= desde)
@@ -1243,12 +1471,13 @@ async def listar_examenes_direccion(
     if docente_id:
         stmt = stmt.where(Examen.docente_id == docente_id)
     examenes = (await db.scalars(stmt)).all()
+    conteos_cal = await _contar_calificaciones_lote(db, [ex.id for ex in examenes])
 
     prog = programa.strip().upper() if programa else ""
     texto = q.strip().casefold()
     salida: list[schemas.ExamenDireccionOut] = []
     for ex in examenes:
-        datos = (await _examen_out(db, ex)).model_dump()
+        datos = _serializar_examen(ex, conteos_cal.get(ex.id, 0)).model_dump()
         datos["programa"] = (
             ex.asignacion.programa
             if ex.asignacion is not None and ex.asignacion.programa
@@ -1274,11 +1503,62 @@ async def notas_examen_direccion(
     db: AsyncSession = Depends(get_db),
     _u: Usuario = Depends(requiere_direccion_o_admin),
 ) -> list[schemas.CalificacionOut]:
-    """Notas del examen para Dirección (solo lectura, para imprimir el acta)."""
+    """Notas del examen para Dirección (solo Matemáticas)."""
     ex = await db.get(Examen, examen_id)
     if ex is None:
         raise HTTPException(status_code=404, detail="Examen no encontrado.")
+    if ex.asignacion is not None:
+        _asegurar_programa_matematicas(ex.asignacion.programa)
     return await _notas_examen_out(db, ex)
+
+
+@router.put("/api/academico/examenes/{examen_id}/notas")
+async def guardar_notas_examen_direccion(
+    examen_id: int,
+    datos: schemas.CalificacionesLoteIn,
+    db: AsyncSession = Depends(get_db),
+    _u: Usuario = Depends(requiere_directora),
+) -> dict:
+    """Permite a Dirección consultar y editar calificaciones de cualquier examen de Matemáticas."""
+    ex = await db.get(Examen, examen_id)
+    if ex is None:
+        raise HTTPException(status_code=404, detail="Examen no encontrado.")
+    if ex.asignacion is not None:
+        _asegurar_programa_matematicas(ex.asignacion.programa)
+
+    stmt_ids = select(Estudiante.id).where(
+        Estudiante.docente_id == ex.docente_id,
+        Estudiante.programa == PROGRAMA_MATEMATICAS,
+    )
+    if ex.asignacion_id is not None:
+        stmt_ids = stmt_ids.where(Estudiante.asignacion_id == ex.asignacion_id)
+    alumnos_ids = set((await db.scalars(stmt_ids)).all())
+
+    existentes = {
+        c.estudiante_id: c
+        for c in (
+            await db.scalars(select(Calificacion).where(Calificacion.examen_id == ex.id))
+        ).all()
+    }
+    guardados = 0
+    for item in datos.notas:
+        if item.estudiante_id not in alumnos_ids:
+            continue
+        actual = existentes.get(item.estudiante_id)
+        if actual is not None:
+            actual.nota = item.nota
+        else:
+            db.add(
+                Calificacion(
+                    examen_id=ex.id,
+                    estudiante_id=item.estudiante_id,
+                    nota=item.nota,
+                    created_at=ahora_lima(),
+                )
+            )
+        guardados += 1
+    await db.commit()
+    return {"ok": True, "guardados": guardados, "mensaje": f"Se guardaron {guardados} calificación(es)."}
 
 
 # ===========================================================================
@@ -1632,6 +1912,11 @@ async def portal_mis_alumnos(
                 horario_texto=e.horario_texto,
                 qr_token=e.qr_token,
                 qr_activo=bool(e.qr_activo),
+                dias_asistencia=(e.dias_asistencia or DIAS_LMV),  # type: ignore[arg-type]
+                es_avance_doble=bool(e.es_avance_doble or e.dias_asistencia == DIAS_LUN_SAB or e.horario_extra_id is not None),
+                horario_extra_id=e.horario_extra_id,
+                horario_extra_texto=e.horario_extra.rango_texto if e.horario_extra else "",
+                dias_horario_extra=e.dias_horario_extra,  # type: ignore[arg-type]
                 estado_vigencia=vig,  # type: ignore[arg-type]
                 dias_gracia_restantes=dias_rest,
                 permite_escaneo=permite,
@@ -1650,15 +1935,29 @@ async def portal_alumnos_scanner(
 ) -> list[schemas.EstudianteScannerOut]:
     """Lista mínima precargada en JS para respuesta instantánea (< 150 ms)."""
     await sincronizar_vigencia_estudiantes(db)
-    await _validar_bloque_docente(db, docente.id, asignacion_id)
+    asig_b = await _validar_bloque_docente(db, docente.id, asignacion_id)
+    if asig_b is not None:
+        _asegurar_programa_matematicas(asig_b.programa)
 
-    stmt = (
-        select(Estudiante)
-        .where(Estudiante.docente_id == docente.id)
-        .order_by(Estudiante.apellidos.asc())
-    )
     if asignacion_id is not None:
-        stmt = stmt.where(Estudiante.asignacion_id == asignacion_id)
+        stmt = (
+            select(Estudiante)
+            .where(
+                Estudiante.docente_id == docente.id,
+                Estudiante.asignacion_id == asignacion_id,
+                Estudiante.programa == PROGRAMA_MATEMATICAS,
+            )
+            .order_by(Estudiante.apellidos.asc())
+        )
+    else:
+        stmt = (
+            select(Estudiante)
+            .where(
+                Estudiante.docente_id == docente.id,
+                Estudiante.programa == PROGRAMA_MATEMATICAS,
+            )
+            .order_by(Estudiante.apellidos.asc())
+        )
     alumnos = (await db.scalars(stmt)).all()
     hoy_f = hoy_lima()
     return [_estudiante_scanner_out(e, hoy_f) for e in alumnos]
@@ -1677,6 +1976,7 @@ async def portal_escanear_estudiante(
     est = await db.scalar(select(Estudiante).where(func.upper(Estudiante.qr_token) == token))
     if est is None:
         raise HTTPException(status_code=404, detail="Código QR estudiantil no reconocido.")
+    _asegurar_programa_matematicas(est.programa)
     if est.docente_id != docente.id:
         raise HTTPException(
             status_code=403,
@@ -1684,13 +1984,20 @@ async def portal_escanear_estudiante(
         )
 
     asig_id = datos.asignacion_id if datos.asignacion_id is not None else est.asignacion_id
+    horario_id = datos.horario_id
     if datos.asignacion_id is not None:
-        await _validar_bloque_docente(db, docente.id, datos.asignacion_id)
-        if est.asignacion_id != datos.asignacion_id:
+        asig_b = await _validar_bloque_docente(db, docente.id, datos.asignacion_id)
+        if asig_b is not None:
+            _asegurar_programa_matematicas(asig_b.programa)
+        if horario_id is None and asig_b is not None:
+            horario_id = asig_b.horario_id
+        if est.asignacion_id != datos.asignacion_id and est.horario_extra_id != horario_id:
             raise HTTPException(
                 status_code=403,
                 detail=f"{est.nombre_completo} pertenece a otro módulo/horario ({est.modulo_nombre} · {est.horario_texto}).",
             )
+    if horario_id is None and est.asignacion is not None:
+        horario_id = est.asignacion.horario_id
 
     momento = ahora_lima()
     fecha_actual = momento.date()
@@ -1713,28 +2020,36 @@ async def portal_escanear_estudiante(
         AsistenciaEstudiante.estudiante_id == est.id,
         AsistenciaEstudiante.fecha == fecha_actual,
     )
-    if asig_id is not None:
+    if horario_id is not None:
+        stmt_dup = stmt_dup.where(AsistenciaEstudiante.horario_id == horario_id)
+    elif asig_id is not None:
         stmt_dup = stmt_dup.where(AsistenciaEstudiante.asignacion_id == asig_id)
     else:
-        stmt_dup = stmt_dup.where(AsistenciaEstudiante.asignacion_id.is_(None))
+        stmt_dup = stmt_dup.where(AsistenciaEstudiante.horario_id.is_(None))
     existente = await db.scalar(stmt_dup)
 
     if existente is not None:
         hora_txt = existente.hora_escaneo.strftime("%H:%M:%S") if existente.hora_escaneo else "hoy"
         raise HTTPException(
             status_code=409,
-            detail=f"{est.nombre_completo} ya registró {existente.estado} hoy en este bloque ({hora_txt}).",
+            detail=f"{est.nombre_completo} ya registró {existente.estado} hoy en este turno ({hora_txt}).",
         )
 
     asistencia = AsistenciaEstudiante(
         estudiante_id=est.id,
         docente_id=docente.id,
         asignacion_id=asig_id,
+        horario_id=horario_id,
+        registrado_por_id=docente.id,
+        registrado_por_rol=ROL_DOCENTE,
+        registrado_por_nombre=f"Coach {docente.nombre_completo}",
+        es_recuperacion=False,
         fecha=fecha_actual,
         hora_escaneo=momento.time().replace(microsecond=0),
         estado=datos.estado,
         created_at=momento,
     )
+    nombre_est = est.nombre_completo
     db.add(asistencia)
     try:
         await db.commit()
@@ -1742,9 +2057,9 @@ async def portal_escanear_estudiante(
         await db.rollback()
         raise HTTPException(
             status_code=409,
-            detail=f"{est.nombre_completo} ya cuenta con asistencia registrada hoy en este bloque.",
+            detail=f"{nombre_est} ya cuenta con asistencia registrada hoy en este turno.",
         )
-    await db.refresh(asistencia)
+    asistencia = await _recargar_asistencia_est(db, asistencia.id)
 
     aviso = ""
     if vigencia == VIGENCIA_GRACIA:
@@ -1769,10 +2084,23 @@ async def portal_asistencia_manual(
     docente: Docente = Depends(requiere_docente),
 ) -> schemas.AsistenciaEstudianteOut:
     est = await db.get(Estudiante, datos.estudiante_id)
-    if est is None or est.docente_id != docente.id:
+    if est is None:
+        raise HTTPException(status_code=404, detail="Estudiante no encontrado.")
+    _asegurar_programa_matematicas(est.programa)
+    if est.docente_id != docente.id:
         raise HTTPException(status_code=404, detail="Estudiante no encontrado en tu grupo.")
 
     asig_id = datos.asignacion_id if datos.asignacion_id is not None else est.asignacion_id
+    horario_id = datos.horario_id
+    if asig_id is not None:
+        asig_obj = await db.get(AsignacionDocente, asig_id)
+        if asig_obj is not None:
+            _asegurar_programa_matematicas(asig_obj.programa)
+            if horario_id is None:
+                horario_id = asig_obj.horario_id
+    if horario_id is None and est.asignacion is not None:
+        horario_id = est.asignacion.horario_id
+
     fecha_obj = datos.fecha or hoy_lima()
     vigencia, _, permite = evaluar_vigencia(est, fecha_obj)
     if datos.estado != ESTADO_EST_FALTA and not permite:
@@ -1788,25 +2116,37 @@ async def portal_asistencia_manual(
         AsistenciaEstudiante.estudiante_id == est.id,
         AsistenciaEstudiante.fecha == fecha_obj,
     )
-    if asig_id is not None:
+    if horario_id is not None:
+        stmt_ex = stmt_ex.where(AsistenciaEstudiante.horario_id == horario_id)
+    elif asig_id is not None:
         stmt_ex = stmt_ex.where(AsistenciaEstudiante.asignacion_id == asig_id)
     else:
-        stmt_ex = stmt_ex.where(AsistenciaEstudiante.asignacion_id.is_(None))
+        stmt_ex = stmt_ex.where(AsistenciaEstudiante.horario_id.is_(None))
     existente = await db.scalar(stmt_ex)
 
     hora_actual = ahora_lima().time().replace(microsecond=0)
     if existente is not None:
         existente.estado = datos.estado
+        existente.registrado_por_id = docente.id
+        existente.registrado_por_rol = ROL_DOCENTE
+        existente.registrado_por_nombre = f"Coach {docente.nombre_completo}"
+        if datos.es_recuperacion:
+            existente.es_recuperacion = True
         if datos.estado != ESTADO_EST_FALTA and existente.hora_escaneo is None:
             existente.hora_escaneo = hora_actual
         await db.commit()
-        await db.refresh(existente)
+        existente = await _recargar_asistencia_est(db, existente.id)
         return _asistencia_est_out(existente)
 
     nueva = AsistenciaEstudiante(
         estudiante_id=est.id,
         docente_id=docente.id,
         asignacion_id=asig_id,
+        horario_id=horario_id,
+        registrado_por_id=docente.id,
+        registrado_por_rol=ROL_DOCENTE,
+        registrado_por_nombre=f"Coach {docente.nombre_completo}",
+        es_recuperacion=bool(datos.es_recuperacion),
         fecha=fecha_obj,
         hora_escaneo=hora_actual if datos.estado != ESTADO_EST_FALTA else None,
         estado=datos.estado,
@@ -1814,7 +2154,7 @@ async def portal_asistencia_manual(
     )
     db.add(nueva)
     await db.commit()
-    await db.refresh(nueva)
+    nueva = await _recargar_asistencia_est(db, nueva.id)
     return _asistencia_est_out(nueva)
 
 
@@ -1827,7 +2167,9 @@ async def portal_listar_asistencias(
     db: AsyncSession = Depends(get_db),
     docente: Docente = Depends(requiere_docente),
 ) -> list[schemas.AsistenciaEstudianteOut]:
-    await _validar_bloque_docente(db, docente.id, asignacion_id)
+    asig_b = await _validar_bloque_docente(db, docente.id, asignacion_id)
+    if asig_b is not None:
+        _asegurar_programa_matematicas(asig_b.programa)
     fecha_desde = desde or hoy_lima()
     fecha_hasta = hasta or hoy_lima()
     stmt = (
@@ -1835,6 +2177,7 @@ async def portal_listar_asistencias(
         .join(Estudiante, AsistenciaEstudiante.estudiante_id == Estudiante.id)
         .where(
             Estudiante.docente_id == docente.id,
+            Estudiante.programa == PROGRAMA_MATEMATICAS,
             AsistenciaEstudiante.fecha >= fecha_desde,
             AsistenciaEstudiante.fecha <= fecha_hasta,
         )
@@ -1851,12 +2194,7 @@ async def portal_listar_asistencias(
 # ---------------------------------------------------------------------------
 # Exámenes y Calificaciones (Docente)
 # ---------------------------------------------------------------------------
-async def _examen_out(db: AsyncSession, ex: Examen) -> schemas.ExamenOut:
-    cnt = (
-        await db.scalar(
-            select(func.count()).select_from(Calificacion).where(Calificacion.examen_id == ex.id)
-        )
-    ) or 0
+def _serializar_examen(ex: Examen, total_calificados: int) -> schemas.ExamenOut:
     return schemas.ExamenOut(
         id=ex.id,
         docente_id=ex.docente_id,
@@ -1869,8 +2207,30 @@ async def _examen_out(db: AsyncSession, ex: Examen) -> schemas.ExamenOut:
         fecha_evaluacion=ex.fecha_evaluacion,
         archivo_url=ex.archivo_url or "",
         created_at=ex.created_at,
-        total_calificados=int(cnt),
+        total_calificados=int(total_calificados),
     )
+
+
+async def _contar_calificaciones_lote(db: AsyncSession, examen_ids: list[int]) -> dict[int, int]:
+    if not examen_ids:
+        return {}
+    filas = (
+        await db.execute(
+            select(Calificacion.examen_id, func.count())
+            .where(Calificacion.examen_id.in_(examen_ids))
+            .group_by(Calificacion.examen_id)
+        )
+    ).all()
+    return {int(eid): int(cnt) for eid, cnt in filas}
+
+
+async def _examen_out(db: AsyncSession, ex: Examen) -> schemas.ExamenOut:
+    cnt = (
+        await db.scalar(
+            select(func.count()).select_from(Calificacion).where(Calificacion.examen_id == ex.id)
+        )
+    ) or 0
+    return _serializar_examen(ex, int(cnt))
 
 
 @router.get("/api/portal/examenes", response_model=list[schemas.ExamenOut])
@@ -1879,7 +2239,9 @@ async def portal_listar_examenes(
     db: AsyncSession = Depends(get_db),
     docente: Docente = Depends(requiere_docente),
 ) -> list[schemas.ExamenOut]:
-    await _validar_bloque_docente(db, docente.id, asignacion_id)
+    asig_b = await _validar_bloque_docente(db, docente.id, asignacion_id)
+    if asig_b is not None:
+        _asegurar_programa_matematicas(asig_b.programa)
     stmt = (
         select(Examen)
         .where(Examen.docente_id == docente.id)
@@ -1887,8 +2249,13 @@ async def portal_listar_examenes(
     )
     if asignacion_id is not None:
         stmt = stmt.where(Examen.asignacion_id == asignacion_id)
-    examenes = (await db.scalars(stmt)).all()
-    return [await _examen_out(db, ex) for ex in examenes]
+    examenes = [
+        ex
+        for ex in (await db.scalars(stmt)).all()
+        if not (ex.asignacion is not None and ex.asignacion.programa == PROGRAMA_NEUROKIDS)
+    ]
+    conteos = await _contar_calificaciones_lote(db, [ex.id for ex in examenes])
+    return [_serializar_examen(ex, conteos.get(ex.id, 0)) for ex in examenes]
 
 
 @router.post("/api/portal/examenes", response_model=schemas.ExamenOut, status_code=201)
@@ -1897,7 +2264,9 @@ async def portal_crear_examen(
     db: AsyncSession = Depends(get_db),
     docente: Docente = Depends(requiere_docente),
 ) -> schemas.ExamenOut:
-    await _validar_bloque_docente(db, docente.id, datos.asignacion_id)
+    asig_b = await _validar_bloque_docente(db, docente.id, datos.asignacion_id)
+    if asig_b is not None:
+        _asegurar_programa_matematicas(asig_b.programa)
     ex = Examen(
         docente_id=docente.id,
         asignacion_id=datos.asignacion_id,
@@ -1925,7 +2294,9 @@ async def portal_editar_examen(
         raise HTTPException(status_code=404, detail="Examen no encontrado.")
     cambios = datos.model_dump(exclude_unset=True)
     if "asignacion_id" in cambios:
-        await _validar_bloque_docente(db, docente.id, cambios["asignacion_id"])
+        asig_b = await _validar_bloque_docente(db, docente.id, cambios["asignacion_id"])
+        if asig_b is not None:
+            _asegurar_programa_matematicas(asig_b.programa)
     for campo, valor in cambios.items():
         setattr(ex, campo, valor)
     await db.commit()
@@ -1957,6 +2328,8 @@ async def portal_subir_archivo_examen(
     ex = await db.get(Examen, examen_id)
     if ex is None or ex.docente_id != docente.id:
         raise HTTPException(status_code=404, detail="Examen no encontrado.")
+    if ex.asignacion is not None:
+        _asegurar_programa_matematicas(ex.asignacion.programa)
     contenido = await archivo.read()
     if len(contenido) > 5 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="El archivo no debe superar 5 MB.")
@@ -1966,10 +2339,15 @@ async def portal_subir_archivo_examen(
             status_code=400,
             detail="Formato no permitido. Usa PDF, Word o imagen (JPG/PNG).",
         )
+    if not _firma_archivo_valida(ext, contenido[:16]):
+        raise HTTPException(
+            status_code=400,
+            detail="El contenido del archivo no coincide con su extensión.",
+        )
     EXAMENES_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     nombre_seguro = f"examen_{ex.id}{ext}"
     destino = EXAMENES_UPLOAD_DIR / nombre_seguro
-    destino.write_bytes(contenido)
+    await run_in_threadpool(destino.write_bytes, contenido)
     ex.archivo_url = f"/static/uploads/examenes/{nombre_seguro}"
     await db.commit()
     return {"ok": True, "archivo_url": ex.archivo_url}
@@ -1984,6 +2362,8 @@ async def portal_listar_notas_examen(
     ex = await db.get(Examen, examen_id)
     if ex is None or ex.docente_id != docente.id:
         raise HTTPException(status_code=404, detail="Examen no encontrado.")
+    if ex.asignacion is not None:
+        _asegurar_programa_matematicas(ex.asignacion.programa)
     return await _notas_examen_out(db, ex)
 
 
@@ -1997,6 +2377,8 @@ async def portal_guardar_notas_lote(
     ex = await db.get(Examen, examen_id)
     if ex is None or ex.docente_id != docente.id:
         raise HTTPException(status_code=404, detail="Examen no encontrado.")
+    if ex.asignacion is not None:
+        _asegurar_programa_matematicas(ex.asignacion.programa)
 
     stmt_ids = select(Estudiante.id).where(Estudiante.docente_id == docente.id)
     if ex.asignacion_id is not None:
@@ -2276,3 +2658,398 @@ async def portal_exportar_grupo(
             "Content-Length": str(len(contenido)),
         },
     )
+
+
+# ===========================================================================
+# 5. LLAMAR LISTA COMPARTIDO (COACHS, SECRETARÍA Y DIRECCIÓN)
+# ===========================================================================
+_DIAS_SEMANA_ES = ("Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo")
+
+
+def _grupo_dia_fecha(f: date) -> str:
+    wd = f.weekday()
+    if wd in (0, 2, 4):
+        return DIAS_LMV
+    if wd in (1, 3, 5):
+        return DIAS_MJS
+    return "DOM"
+
+
+def _etiqueta_actor(actor: Usuario | Docente) -> str:
+    if actor.rol == ROL_DOCENTE:
+        return f"Coach {actor.nombre_completo}"
+    if actor.rol == ROL_ADMIN:
+        return f"Secretaría ({actor.nombre})"
+    return f"Dirección ({actor.nombre})"
+
+
+@router.get("/api/academico/llamar-lista")
+async def llamar_lista_obtener(
+    programa: schemas.Programa = Query(PROGRAMA_MATEMATICAS),
+    fecha: Optional[date] = Query(None),
+    horario_id: Optional[int] = Query(None),
+    docente_id: Optional[int] = Query(None),
+    asignacion_id: Optional[int] = Query(None),
+    db: AsyncSession = Depends(get_db),
+    actor: Usuario | Docente = Depends(requiere_cualquier_usuario),
+) -> dict:
+    _asegurar_programa_matematicas(programa)
+    await sincronizar_vigencia_estudiantes(db)
+    fecha_obj = fecha or hoy_lima()
+    dia_semana = _DIAS_SEMANA_ES[fecha_obj.weekday()]
+    grupo_dia = _grupo_dia_fecha(fecha_obj)
+
+    horarios = (
+        await db.scalars(
+            select(Horario).where(Horario.activo.is_(True)).order_by(Horario.hora_inicio.asc())
+        )
+    ).all()
+    if horario_id is None and horarios:
+        horario_id = horarios[0].id
+
+    asigs_mat = (
+        await db.scalars(
+            select(AsignacionDocente)
+            .where(
+                AsignacionDocente.activo.is_(True),
+                AsignacionDocente.programa == PROGRAMA_MATEMATICAS,
+            )
+            .order_by(AsignacionDocente.id.asc())
+        )
+    ).all()
+    docentes_opciones = sorted(
+        {(a.docente_id, a.docente_nombre if hasattr(a, "docente_nombre") else (a.docente.nombre_completo if a.docente else f"Docente {a.docente_id}")) for a in asigs_mat},
+        key=lambda x: x[1],
+    )
+    asignaciones_opciones = [
+        {
+            "id": a.id,
+            "docente_id": a.docente_id,
+            "docente_nombre": a.docente.nombre_completo if a.docente else "",
+            "horario_id": a.horario_id,
+            "etiqueta": f"{a.etiqueta_bloque} — {a.docente.nombre_completo if a.docente else ''}",
+        }
+        for a in asigs_mat
+    ]
+
+    stmt_est = (
+        select(Estudiante)
+        .where(Estudiante.programa == PROGRAMA_MATEMATICAS)
+        .order_by(Estudiante.apellidos.asc(), Estudiante.nombres.asc())
+    )
+    if actor.rol == ROL_DOCENTE:
+        stmt_est = stmt_est.where(Estudiante.docente_id == actor.id)
+    elif docente_id is not None:
+        stmt_est = stmt_est.where(Estudiante.docente_id == docente_id)
+    if asignacion_id is not None:
+        stmt_est = stmt_est.where(Estudiante.asignacion_id == asignacion_id)
+
+    estudiantes = (await db.scalars(stmt_est)).all()
+
+    est_ids = [e.id for e in estudiantes]
+    asist_map: dict[int, AsistenciaEstudiante] = {}
+    sem_counts: dict[int, int] = {}
+
+    if est_ids:
+        if horario_id is not None:
+            asist_dia = (
+                await db.scalars(
+                    select(AsistenciaEstudiante).where(
+                        AsistenciaEstudiante.estudiante_id.in_(est_ids),
+                        AsistenciaEstudiante.fecha == fecha_obj,
+                        AsistenciaEstudiante.horario_id == horario_id,
+                    )
+                )
+            ).all()
+            asist_map = {a.estudiante_id: a for a in asist_dia}
+
+        lunes_sem = fecha_obj - timedelta(days=fecha_obj.weekday())
+        sabado_sem = lunes_sem + timedelta(days=5)
+        sem_rows = (
+            await db.execute(
+                select(AsistenciaEstudiante.estudiante_id, func.count())
+                .where(
+                    AsistenciaEstudiante.estudiante_id.in_(est_ids),
+                    AsistenciaEstudiante.fecha >= lunes_sem,
+                    AsistenciaEstudiante.fecha <= sabado_sem,
+                    AsistenciaEstudiante.estado.in_([ESTADO_EST_PRESENTE, ESTADO_EST_TARDANZA]),
+                )
+                .group_by(AsistenciaEstudiante.estudiante_id)
+            )
+        ).all()
+        sem_counts = {int(eid): int(cnt) for eid, cnt in sem_rows}
+
+    alumnos: list[dict] = []
+    otros_alumnos: list[dict] = []
+
+    for e in estudiantes:
+        vig, dias_rest, permite = evaluar_vigencia(e, fecha_obj)
+        if not permite and e.id not in asist_map:
+            continue
+
+        dias_p = (e.dias_asistencia or DIAS_LMV).upper()
+        dias_ex = (e.dias_horario_extra or dias_p).upper()
+        en_principal = bool(
+            horario_id is not None
+            and e.asignacion
+            and e.asignacion.horario_id == horario_id
+            and (dias_p == DIAS_LUN_SAB or dias_p == grupo_dia)
+        )
+        en_extra = bool(
+            horario_id is not None
+            and e.horario_extra_id == horario_id
+            and (dias_ex == DIAS_LUN_SAB or dias_ex == grupo_dia)
+        )
+        asig_hoy = asist_map.get(e.id)
+
+        meta_sem = 6 if dias_p == DIAS_LUN_SAB else 3
+        if e.horario_extra_id is not None:
+            meta_sem += 6 if dias_ex == DIAS_LUN_SAB else 3
+
+        es_doble = bool(e.es_avance_doble or dias_p == DIAS_LUN_SAB or e.horario_extra_id is not None)
+        item = {
+            "id": e.id,
+            "numero_matricula": e.numero_matricula,
+            "nombre_completo": e.nombre_completo,
+            "programa": e.programa or PROGRAMA_MATEMATICAS,
+            "nivel": e.nivel or NIVEL_PRIMARIA,
+            "grado": e.grado,
+            "docente_id": e.docente_id,
+            "docente_nombre": e.docente_nombre,
+            "modulo_nombre": e.modulo_nombre,
+            "horario_texto": e.horario_texto,
+            "dias_asistencia": dias_p,
+            "es_avance_doble": es_doble,
+            "horario_extra_id": e.horario_extra_id,
+            "horario_extra_texto": e.horario_extra.rango_texto if e.horario_extra else "",
+            "dias_horario_extra": e.dias_horario_extra,
+            "estado_vigencia": vig,
+            "dias_gracia_restantes": dias_rest,
+            "permite_escaneo": permite,
+            "asistencias_semana": sem_counts.get(e.id, 0),
+            "meta_semana": meta_sem,
+            "estado_hoy": asig_hoy.estado if asig_hoy else None,
+            "hora_escaneo": asig_hoy.hora_escaneo.strftime("%H:%M") if (asig_hoy and asig_hoy.hora_escaneo) else "",
+            "registrado_por_nombre": asig_hoy.registrado_por_nombre if asig_hoy else "",
+            "registrado_por_rol": asig_hoy.registrado_por_rol if asig_hoy else "",
+            "es_recuperacion": bool(asig_hoy.es_recuperacion) if asig_hoy else False,
+        }
+
+        if en_principal or en_extra or asig_hoy is not None:
+            alumnos.append(item)
+        else:
+            otros_alumnos.append(item)
+
+    return {
+        "programa": programa,
+        "fecha": fecha_obj.isoformat(),
+        "dia_semana": dia_semana,
+        "grupo_dia": grupo_dia,
+        "horario_id": horario_id,
+        "horarios": [schemas.HorarioOut.model_validate(h).model_dump() for h in horarios],
+        "docentes": [{"id": d_id, "nombre_completo": d_nom} for d_id, d_nom in docentes_opciones],
+        "asignaciones": asignaciones_opciones,
+        "alumnos": alumnos,
+        "otros_alumnos": otros_alumnos,
+    }
+
+
+@router.post("/api/academico/llamar-lista/marcar", response_model=schemas.AsistenciaEstudianteOut)
+async def llamar_lista_marcar(
+    datos: schemas.LlamarListaMarcarIn,
+    db: AsyncSession = Depends(get_db),
+    actor: Usuario | Docente = Depends(requiere_cualquier_usuario),
+) -> schemas.AsistenciaEstudianteOut:
+    est = await db.get(Estudiante, datos.estudiante_id)
+    if est is None:
+        raise HTTPException(status_code=404, detail="Estudiante no encontrado.")
+    _asegurar_programa_matematicas(est.programa)
+    hor = await db.get(Horario, datos.horario_id)
+    if hor is None:
+        raise HTTPException(status_code=404, detail="Horario no encontrado.")
+
+    fecha_obj = datos.fecha or hoy_lima()
+    vig, _, permite = evaluar_vigencia(est, fecha_obj)
+    if datos.estado != ESTADO_EST_FALTA and not permite:
+        if est.qr_activo:
+            est.qr_activo = False
+            await db.commit()
+        raise HTTPException(
+            status_code=403,
+            detail="QR CADUCADO / INACTIVO: el estudiante superó los 30 días de gracia.",
+        )
+
+    existente = await db.scalar(
+        select(AsistenciaEstudiante).where(
+            AsistenciaEstudiante.estudiante_id == est.id,
+            AsistenciaEstudiante.fecha == fecha_obj,
+            AsistenciaEstudiante.horario_id == datos.horario_id,
+        )
+    )
+    hora_actual = ahora_lima().time().replace(microsecond=0)
+    etiqueta_reg = _etiqueta_actor(actor)
+    doc_id = actor.id if actor.rol == ROL_DOCENTE else est.docente_id
+
+    if existente is not None:
+        existente.estado = datos.estado
+        existente.registrado_por_id = actor.id
+        existente.registrado_por_rol = actor.rol
+        existente.registrado_por_nombre = etiqueta_reg
+        if datos.es_recuperacion:
+            existente.es_recuperacion = True
+        if datos.estado != ESTADO_EST_FALTA and existente.hora_escaneo is None:
+            existente.hora_escaneo = hora_actual
+        await db.commit()
+        existente = await _recargar_asistencia_est(db, existente.id)
+        return _asistencia_est_out(existente)
+
+    nueva = AsistenciaEstudiante(
+        estudiante_id=est.id,
+        docente_id=doc_id,
+        asignacion_id=est.asignacion_id,
+        horario_id=datos.horario_id,
+        registrado_por_id=actor.id,
+        registrado_por_rol=actor.rol,
+        registrado_por_nombre=etiqueta_reg,
+        es_recuperacion=bool(datos.es_recuperacion),
+        fecha=fecha_obj,
+        hora_escaneo=hora_actual if datos.estado != ESTADO_EST_FALTA else None,
+        estado=datos.estado,
+        created_at=ahora_lima(),
+    )
+    db.add(nueva)
+    await db.commit()
+    nueva = await _recargar_asistencia_est(db, nueva.id)
+    return _asistencia_est_out(nueva)
+
+
+@router.get("/api/academico/asistencias/imprimible", response_class=HTMLResponse)
+async def reporte_asistencias_imprimible(
+    request: Request,
+    programa: schemas.Programa = Query(PROGRAMA_MATEMATICAS),
+    fecha: Optional[date] = Query(None),
+    horario_id: Optional[int] = Query(None),
+    docente_id: Optional[int] = Query(None),
+    asignacion_id: Optional[int] = Query(None),
+    autoprint: bool = Query(True),
+    db: AsyncSession = Depends(get_db),
+    actor: Usuario | Docente = Depends(requiere_cualquier_usuario),
+) -> HTMLResponse:
+    """Vista HTML A4 limpia con @media print para guardar como PDF y compartir en WhatsApp."""
+    _asegurar_programa_matematicas(programa)
+    data = await llamar_lista_obtener(
+        programa=programa,
+        fecha=fecha,
+        horario_id=horario_id,
+        docente_id=docente_id,
+        asignacion_id=asignacion_id,
+        db=db,
+        actor=actor,
+    )
+    hor_obj = await db.get(Horario, data["horario_id"]) if data.get("horario_id") else None
+    horario_texto = hor_obj.rango_texto if hor_obj else "Todos los turnos"
+    doc_nombre = "Todos los docentes"
+    if actor.rol == ROL_DOCENTE:
+        doc_nombre = f"Prof. {actor.nombre_completo}"
+    elif docente_id:
+        doc_obj = await db.get(Docente, docente_id)
+        if doc_obj:
+            doc_nombre = f"Prof. {doc_obj.nombre_completo}"
+    elif asignacion_id:
+        asig_obj = await db.get(AsignacionDocente, asignacion_id)
+        if asig_obj and asig_obj.docente:
+            doc_nombre = f"Prof. {asig_obj.docente.nombre_completo}"
+
+    alumnos = data.get("alumnos", [])
+    presentes = sum(1 for a in alumnos if a.get("estado_hoy") == ESTADO_EST_PRESENTE)
+    tardanzas = sum(1 for a in alumnos if a.get("estado_hoy") == ESTADO_EST_TARDANZA)
+    faltas = sum(1 for a in alumnos if a.get("estado_hoy") == ESTADO_EST_FALTA)
+    sin_marcar = sum(1 for a in alumnos if not a.get("estado_hoy"))
+
+    fecha_obj = date.fromisoformat(data["fecha"])
+    respuesta = templates.TemplateResponse(
+        "reporte_asistencia_print.html",
+        {
+            "request": request,
+            "fecha_texto": fecha_obj.strftime("%d/%m/%Y"),
+            "dia_semana": data.get("dia_semana", ""),
+            "grupo_dia": data.get("grupo_dia", ""),
+            "horario_texto": horario_texto,
+            "docente_nombre": doc_nombre,
+            "alumnos": alumnos,
+            "presentes": presentes,
+            "tardanzas": tardanzas,
+            "faltas": faltas,
+            "sin_marcar": sin_marcar,
+            "autoprint": autoprint,
+            "fecha_emision": ahora_lima().strftime("%d/%m/%Y %H:%M"),
+        },
+    )
+    respuesta.headers["Cache-Control"] = "no-store"
+    return respuesta
+
+
+@router.get("/api/academico/examenes/{examen_id}/imprimible", response_class=HTMLResponse)
+async def reporte_notas_imprimible(
+    examen_id: int,
+    request: Request,
+    autoprint: bool = Query(True),
+    db: AsyncSession = Depends(get_db),
+    actor: Usuario | Docente = Depends(requiere_cualquier_usuario),
+) -> HTMLResponse:
+    """Vista HTML A4 limpia con @media print de notas del examen para guardar como PDF."""
+    ex = await db.get(Examen, examen_id)
+    if ex is None:
+        raise HTTPException(status_code=404, detail="Examen no encontrado.")
+    if ex.asignacion is not None:
+        _asegurar_programa_matematicas(ex.asignacion.programa)
+    if actor.rol == ROL_DOCENTE and ex.docente_id != actor.id:
+        raise HTTPException(status_code=403, detail="Este examen pertenece a otro docente.")
+
+    notas = await _notas_examen_out(db, ex)
+    est_ids = [n.estudiante_id for n in notas]
+    obs_map: dict[int, str] = {}
+    if est_ids:
+        obs_rows = (
+            await db.scalars(
+                select(ObservacionEstudiante)
+                .where(ObservacionEstudiante.estudiante_id.in_(est_ids))
+                .order_by(ObservacionEstudiante.fecha.desc(), ObservacionEstudiante.id.desc())
+            )
+        ).all()
+        for o in obs_rows:
+            if o.estudiante_id not in obs_map and (o.comentario or "").strip():
+                obs_map[o.estudiante_id] = o.comentario.strip()
+
+    filas = [
+        {
+            "numero_matricula": n.numero_matricula,
+            "estudiante_nombre": n.estudiante_nombre,
+            "estudiante_grado": n.estudiante_grado,
+            "nota": n.nota,
+            "observacion": obs_map.get(n.estudiante_id, ""),
+        }
+        for n in notas
+    ]
+    calificadas = [n.nota for n in notas if n.nota is not None]
+    promedio = round(sum(calificadas) / len(calificadas), 2) if calificadas else None
+
+    respuesta = templates.TemplateResponse(
+        "reporte_notas_print.html",
+        {
+            "request": request,
+            "examen": ex,
+            "docente_nombre": ex.docente.nombre_completo if ex.docente else "Sin asignar",
+            "modulo_nombre": ex.asignacion.modulo.nombre if (ex.asignacion and ex.asignacion.modulo) else "Matemáticas",
+            "horario_texto": ex.asignacion.horario.rango_texto if (ex.asignacion and ex.asignacion.horario) else "General",
+            "fecha_texto": ex.fecha_evaluacion.strftime("%d/%m/%Y"),
+            "filas": filas,
+            "total_alumnos": len(filas),
+            "total_calificados": len(calificadas),
+            "promedio": promedio,
+            "autoprint": autoprint,
+            "fecha_emision": ahora_lima().strftime("%d/%m/%Y %H:%M"),
+        },
+    )
+    respuesta.headers["Cache-Control"] = "no-store"
+    return respuesta

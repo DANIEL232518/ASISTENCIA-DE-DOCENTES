@@ -44,6 +44,8 @@
         color: #ffffff;
       }
       .sheet {
+        position: relative;
+        overflow: hidden;
         max-width: 210mm;
         min-height: 297mm;
         margin: 14px auto 28px;
@@ -53,6 +55,23 @@
         display: flex;
         flex-direction: column;
         justify-content: space-between;
+      }
+      .sheet > *:not(.watermark) {
+        position: relative;
+        z-index: 1;
+      }
+      .watermark {
+        position: absolute;
+        top: 50%;
+        left: 50%;
+        transform: translate(-50%, -50%);
+        width: 340px;
+        max-width: 72%;
+        opacity: 0.08;
+        pointer-events: none;
+        z-index: 0;
+        -webkit-print-color-adjust: exact;
+        print-color-adjust: exact;
       }
       .header {
         display: flex;
@@ -202,6 +221,7 @@
     </div>
 
     <article class="sheet">
+      <img src="/static/img/logo.png" class="watermark" alt="" />
       <div>
         <header class="header">
           <div class="brand">
@@ -252,15 +272,23 @@
         </section>
 
         <section class="box">
-          <p class="box-title">Datos del Padre, Madre o Apoderado</p>
+          <p class="box-title">Datos del Padre, Madre o Apoderado(s)</p>
           <div class="grid">
             <div>
-              <div class="field-label">Nombre completo del apoderado</div>
+              <div class="field-label">Responsable 1 (Principal)</div>
               <div class="field-value">{{ apoderado_nombre }}</div>
             </div>
             <div>
-              <div class="field-label">Teléfono de contacto</div>
+              <div class="field-label">Teléfono responsable 1</div>
               <div class="field-value">{{ apoderado_telefono }}</div>
+            </div>
+            <div>
+              <div class="field-label">Responsable 2 (Respaldo)</div>
+              <div class="field-value">{{ apoderado_2_nombre if apoderado_2_nombre else "________________________" }}</div>
+            </div>
+            <div>
+              <div class="field-label">Teléfono responsable 2</div>
+              <div class="field-value">{{ telefono_apoderado_2 if telefono_apoderado_2 else "________________________" }}</div>
             </div>
           </div>
         </section>

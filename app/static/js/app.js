@@ -980,6 +980,7 @@ async function registrarEscaneo(docente, evento) {
       estado: a.estado,
     });
     pintarRecientes();
+    mostrarAccesoAjusteSalida(a, res.evento);
   } catch (e) {
     state.escaneados.delete(clave);
     beep(false);
@@ -1227,19 +1228,42 @@ async function consultarHistorial() {
         </div>
       </td>
       <td class="td tabular-nums">${hhmmss(r.hora_escaneo_real)}</td>
-      <td class="td tabular-nums font-semibold">${hhmmss(r.hora_computable)}</td>
+      <td class="td tabular-nums">
+        <span class="font-semibold">${hhmmss(r.hora_computable)}</span>
+        ${
+          r.hora_fin_efectiva
+            ? `<p class="mt-0.5 text-[11px] font-semibold text-amber-700 dark:text-amber-300" title="${esc(
+                r.motivo_ajuste || 'Hora de salida ajustada'
+              )}">${hhmm(r.evento_hora_inicio)}–${hhmm(r.hora_fin_efectiva)} · ajustado de ${hhmm(
+                r.evento_hora_fin
+              )}${r.motivo_ajuste ? ` (${esc(r.motivo_ajuste)})` : ''}</p>`
+            : ''
+        }
+      </td>
       <td class="td"><span class="${r.estado === 'TARDANZA' ? 'badge-tardanza' : 'badge-puntual'}">${esc(r.estado)}</span></td>
       <td class="td text-xs">${esc(r.registrado_por)}</td>
-      ${
-        esDirectora()
-          ? `<td class="td text-right">
-               <button class="btn-soft !px-2 !py-1 text-xs" data-eliminar-asistencia="${r.id}">Eliminar</button>
-             </td>`
-          : ''
-      }
+      <td class="td text-right whitespace-nowrap">
+        ${
+          !r.pagado
+            ? `<button class="btn-soft !px-2 !py-1 text-xs" data-ajustar-salida="${r.id}">Salida</button>`
+            : ''
+        }
+        ${
+          esDirectora()
+            ? `<button class="btn-soft !px-2 !py-1 text-xs" data-eliminar-asistencia="${r.id}">Eliminar</button>`
+            : ''
+        }
+      </td>
     </tr>`
     )
     .join('');
+
+  $$('[data-ajustar-salida]', tbody).forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const reg = registros.find((x) => x.id === Number(btn.dataset.ajustarSalida));
+      if (reg) abrirModalHoraFin(reg);
+    });
+  });
 
   $$('[data-eliminar-asistencia]', tbody).forEach((btn) => {
     btn.addEventListener('click', async () => {
@@ -1450,7 +1474,18 @@ function pintarPagos(datos, docentes = []) {
       <td class="td whitespace-nowrap text-xs">${fechaCorta(f.fecha)}</td>
       <td class="td max-w-[180px] truncate text-xs">${esc(f.evento_titulo)}</td>
       <td class="td max-w-[200px] truncate text-xs font-medium">${esc(f.docente_nombre)}</td>
-      <td class="td whitespace-nowrap text-xs">${hhmm(f.hora_inicio)}</td>
+      <td class="td whitespace-nowrap text-xs">
+        <span>${hhmm(f.hora_inicio)}</span>
+        ${
+          f.hora_fin_efectiva
+            ? `<p class="text-[10px] font-semibold text-amber-700 dark:text-amber-300" title="${esc(
+                f.motivo_ajuste || ''
+              )}">${hhmm(f.hora_inicio)}–${hhmm(f.hora_fin_efectiva)} · ajustado de ${hhmm(f.hora_fin)}${
+                f.motivo_ajuste ? ` (${esc(f.motivo_ajuste)})` : ''
+              }</p>`
+            : ''
+        }
+      </td>
       <td class="td whitespace-nowrap text-xs">${hhmmss(f.hora_escaneo_real)}</td>
       <td class="td"><span class="${f.estado === 'TARDANZA' ? 'badge-tardanza' : 'badge-puntual'}">${esc(
         f.estado
@@ -2280,6 +2315,36 @@ function cerrarModal(id) {
   }
 }
 
+function sumarHorasHHMM(hhmmStr, horas) {
+  const [h, m] = String(hhmmStr || '08:00').slice(0, 5).split(':').map(Number);
+  const total = Math.min(23 * 60 + 59, (h || 0) * 60 + (m || 0) + Math.round(horas * 60));
+  return `${String(Math.floor(total / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`;
+}
+
+function mostrarAccesoAjusteSalida(asist, evento) {
+  const card = $('#scanAjusteCard');
+  if (!card || !asist) return;
+  const ini = hhmm((evento && evento.hora_inicio) || asist.evento_hora_inicio || asist.hora_computable);
+  const fin = hhmm((evento && evento.hora_fin) || asist.evento_hora_fin);
+  card.hidden = false;
+  card.dataset.asistId = String(asist.id);
+  card.dataset.inicio = ini;
+  card.dataset.fin = fin;
+  $('#scanAjusteMeta').textContent = `${asist.docente_nombre} · ${ini}–${fin}`;
+  $('#scanAjusteHoraFin').value = asist.hora_fin_efectiva ? hhmm(asist.hora_fin_efectiva) : fin;
+  $('#scanAjusteMotivo').value = asist.motivo_ajuste || '';
+}
+
+function abrirModalHoraFin(reg) {
+  $('#hfAsistId').value = String(reg.id);
+  const ini = hhmm(reg.evento_hora_inicio || reg.hora_computable);
+  const fin = hhmm(reg.evento_hora_fin);
+  $('#hfMeta').textContent = `${reg.docente_nombre} · ${reg.evento_titulo} (${ini}–${fin})`;
+  $('#hfHoraFin').value = reg.hora_fin_efectiva ? hhmm(reg.hora_fin_efectiva) : fin;
+  $('#hfMotivo').value = reg.motivo_ajuste || '';
+  abrirModal('modalHoraFin');
+}
+
 function debounce(fn, ms) {
   let t;
   return (...args) => {
@@ -2292,6 +2357,92 @@ function debounce(fn, ms) {
 /* Enlazado general de la app                                          */
 /* ------------------------------------------------------------------ */
 function enlazarAcciones() {
+  if ($('#btnScanAjuste2h')) {
+    $('#btnScanAjuste2h').addEventListener('click', () => {
+      const card = $('#scanAjusteCard');
+      if (!card) return;
+      const sugerida = sumarHorasHHMM(card.dataset.inicio || '08:00', 2);
+      const fin = card.dataset.fin || '23:59';
+      $('#scanAjusteHoraFin').value = sugerida <= fin ? sugerida : fin;
+      if (!$('#scanAjusteMotivo').value.trim()) $('#scanAjusteMotivo').value = 'Turno parcial 2h';
+    });
+  }
+  if ($('#btnScanAjusteGuardar')) {
+    $('#btnScanAjusteGuardar').addEventListener('click', async () => {
+      const id = $('#scanAjusteCard')?.dataset.asistId;
+      const hora = $('#scanAjusteHoraFin')?.value;
+      if (!id || !hora) return;
+      try {
+        await api(`/api/asistencias/${id}/hora-fin`, {
+          method: 'PATCH',
+          body: {
+            hora_fin_efectiva: `${hora.slice(0, 5)}:00`,
+            motivo_ajuste: ($('#scanAjusteMotivo')?.value || '').trim(),
+          },
+        });
+        toast('Hora de salida ajustada.', 'ok');
+      } catch (e) {
+        toast(e.message, 'error');
+      }
+    });
+  }
+  if ($('#btnScanAjusteReset')) {
+    $('#btnScanAjusteReset').addEventListener('click', async () => {
+      const id = $('#scanAjusteCard')?.dataset.asistId;
+      if (!id) return;
+      try {
+        await api(`/api/asistencias/${id}/hora-fin`, {
+          method: 'PATCH',
+          body: { hora_fin_efectiva: null, motivo_ajuste: '' },
+        });
+        $('#scanAjusteHoraFin').value = $('#scanAjusteCard')?.dataset.fin || '';
+        $('#scanAjusteMotivo').value = '';
+        toast('Se restauró la hora fin del evento.', 'ok');
+      } catch (e) {
+        toast(e.message, 'error');
+      }
+    });
+  }
+  if ($('#formHoraFin')) {
+    $('#formHoraFin').addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const id = $('#hfAsistId').value;
+      const hora = $('#hfHoraFin').value;
+      if (!id || !hora) return;
+      try {
+        await api(`/api/asistencias/${id}/hora-fin`, {
+          method: 'PATCH',
+          body: {
+            hora_fin_efectiva: `${hora.slice(0, 5)}:00`,
+            motivo_ajuste: ($('#hfMotivo').value || '').trim(),
+          },
+        });
+        toast('Hora de salida actualizada.', 'ok');
+        cerrarModal('modalHoraFin');
+        consultarHistorial();
+      } catch (e) {
+        toast(e.message, 'error');
+      }
+    });
+  }
+  if ($('#btnHfReset')) {
+    $('#btnHfReset').addEventListener('click', async () => {
+      const id = $('#hfAsistId').value;
+      if (!id) return;
+      try {
+        await api(`/api/asistencias/${id}/hora-fin`, {
+          method: 'PATCH',
+          body: { hora_fin_efectiva: null, motivo_ajuste: '' },
+        });
+        toast('Hora de salida restaurada.', 'ok');
+        cerrarModal('modalHoraFin');
+        consultarHistorial();
+      } catch (e) {
+        toast(e.message, 'error');
+      }
+    });
+  }
+
   $('#btnEscanearGrande').addEventListener('click', () => {
     location.hash = '#/escanear';
   });

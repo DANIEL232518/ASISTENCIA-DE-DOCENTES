@@ -21,8 +21,8 @@ _OPCIONES_POOL = (
     {}
     if _ES_SQLITE
     else {
-        "pool_size": int(os.getenv("DB_POOL_SIZE", "15")),
-        "max_overflow": int(os.getenv("DB_MAX_OVERFLOW", "15")),
+        "pool_size": int(os.getenv("DB_POOL_SIZE", "8")),
+        "max_overflow": int(os.getenv("DB_MAX_OVERFLOW", "12")),
     }
 )
 engine = create_async_engine(

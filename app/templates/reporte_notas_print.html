@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Reporte de Notas · {{ examen.titulo }}</title>
+    <style>
+      @page {
+        size: A4 portrait;
+        margin: 14mm 16mm;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: #f1f5f9;
+        color: #0f172a;
+        font-family: "Segoe UI", Roboto, Arial, sans-serif;
+        font-size: 12.5px;
+        line-height: 1.45;
+      }
+      .toolbar {
+        max-width: 210mm;
+        margin: 12px auto 0;
+        padding: 0 12px;
+        display: flex;
+        justify-content: flex-end;
+        gap: 8px;
+      }
+      .btn {
+        border: 1px solid #cbd5e1;
+        background: #ffffff;
+        color: #0f172a;
+        padding: 8px 14px;
+        border-radius: 8px;
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .btn-primary {
+        border-color: #059669;
+        background: #059669;
+        color: #ffffff;
+      }
+      .sheet {
+        position: relative;
+        overflow: hidden;
+        max-width: 210mm;
+        margin: 12px auto 24px;
+        background: #ffffff;
+        padding: 16mm 16mm;
+        box-shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
+      }
+      .sheet > *:not(.watermark) {
+        position: relative;
+        z-index: 1;
+      }
+      .watermark {
+        position: absolute;
+        top: 50%;
+        left: 50%;
+        transform: translate(-50%, -50%);
+        width: 320px;
+        max-width: 70%;
+        opacity: 0.08;
+        pointer-events: none;
+        z-index: 0;
+        -webkit-print-color-adjust: exact;
+        print-color-adjust: exact;
+      }
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+      .brand img {
+        height: 44px;
+        width: 44px;
+        border-radius: 8px;
+        object-fit: cover;
+      }
+      .header {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        border-bottom: 2px solid #0f172a;
+        padding-bottom: 10px;
+        margin-bottom: 14px;
+      }
+      .header h1 {
+        margin: 0;
+        font-size: 17px;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+      }
+      .header p {
+        margin: 2px 0 0;
+        font-size: 11px;
+        color: #475569;
+      }
+      .meta {
+        text-align: right;
+        font-size: 11px;
+        color: #334155;
+      }
+      .summary {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 8px;
+        margin-bottom: 14px;
+      }
+      .stat {
+        border: 1px solid #cbd5e1;
+        border-radius: 6px;
+        padding: 8px 10px;
+        text-align: center;
+      }
+      .stat-label {
+        font-size: 10px;
+        text-transform: uppercase;
+        color: #64748b;
+        font-weight: 700;
+      }
+      .stat-val {
+        font-size: 16px;
+        font-weight: 800;
+        margin-top: 2px;
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 12px;
+      }
+      th, td {
+        border: 1px solid #cbd5e1;
+        padding: 6px 8px;
+        text-align: left;
+      }
+      th {
+        background: #f8fafc;
+        font-size: 11px;
+        text-transform: uppercase;
+        color: #334155;
+      }
+      .nota-cell {
+        text-align: center;
+        font-weight: 800;
+      }
+      .footer {
+        margin-top: 16px;
+        border-top: 1px solid #e2e8f0;
+        padding-top: 8px;
+        display: flex;
+        justify-content: space-between;
+        font-size: 10px;
+        color: #64748b;
+      }
+      @media print {
+        body {
+          background: #ffffff;
+        }
+        .toolbar {
+          display: none !important;
+        }
+        .sheet {
+          margin: 0;
+          padding: 0;
+          box-shadow: none;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="toolbar">
+      <button type="button" class="btn" onclick="window.close()">Cerrar</button>
+      <button type="button" class="btn btn-primary" onclick="window.print()">Guardar PDF / Imprimir</button>
+    </div>
+
+    <article class="sheet">
+      <img src="/static/img/logo.png" class="watermark" alt="" />
+      <header class="header">
+        <div class="brand">
+          <img src="/static/img/logo.png" alt="Logo Neurociencias" onerror="this.style.display='none'" />
+          <div>
+            <h1>Neurociencias — Reporte de Notas</h1>
+            <p>Examen: <strong>{{ examen.titulo }}</strong> · Programa: Matemáticas</p>
+          </div>
+        </div>
+        <div class="meta">
+          <div><strong>Fecha:</strong> {{ fecha_texto }}</div>
+          <div><strong>Horario:</strong> {{ modulo_nombre }} ({{ horario_texto }})</div>
+          <div><strong>Docente:</strong> Prof. {{ docente_nombre }}</div>
+        </div>
+      </header>
+
+      {% if examen.descripcion %}
+      <p style="margin: 0 0 12px; font-size: 12px; color: #334155;">
+        <strong>Descripción:</strong> {{ examen.descripcion }}
+      </p>
+      {% endif %}
+
+      <section class="summary">
+        <div class="stat">
+          <div class="stat-label">Estudiantes</div>
+          <div class="stat-val">{{ total_alumnos }}</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">Calificados</div>
+          <div class="stat-val">{{ total_calificados }}</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">Promedio del grupo</div>
+          <div class="stat-val">{{ promedio if promedio is not none else "—" }}</div>
+        </div>
+      </section>
+
+      <table>
+        <thead>
+          <tr>
+            <th style="width: 34px">#</th>
+            <th>Matrícula</th>
+            <th>Estudiante</th>
+            <th>Grado</th>
+            <th style="width: 72px; text-align: center">Nota</th>
+            <th>Observación reciente</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for f in filas %}
+          <tr>
+            <td>{{ loop.index }}</td>
+            <td>{{ f.numero_matricula }}</td>
+            <td><strong>{{ f.estudiante_nombre }}</strong></td>
+            <td>{{ f.estudiante_grado }}</td>
+            <td class="nota-cell">{{ "%.1f"|format(f.nota) if f.nota is not none else "Sin nota" }}</td>
+            <td>{{ f.observacion or "—" }}</td>
+          </tr>
+          {% else %}
+          <tr>
+            <td colspan="6" style="text-align: center; color: #64748b">No hay estudiantes registrados en este examen.</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+
+      <footer class="footer">
+        <span>Neurociencias · Reporte Académico de Evaluaciones</span>
+        <span>Emitido: {{ fecha_emision }}</span>
+      </footer>
+    </article>
+
+    {% if autoprint %}
+    <script>
+      window.addEventListener("load", function () {
+        setTimeout(function () { window.print(); }, 250);
+      });
+    </script>
+    {% endif %}
+  </body>
+</html>

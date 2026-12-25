@@ -43,6 +43,11 @@ ESTADOS_ESTUDIANTE = (ESTADO_EST_PRESENTE, ESTADO_EST_TARDANZA, ESTADO_EST_FALTA
 VIGENCIA_VIGENTE = "VIGENTE"
 VIGENCIA_GRACIA = "GRACIA"
 VIGENCIA_CADUCADO = "CADUCADO"
+
+DIAS_LMV = "LMV"
+DIAS_MJS = "MJS"
+DIAS_LUN_SAB = "LUN_SAB"
+DIAS_ASISTENCIA_VALIDOS = (DIAS_LMV, DIAS_MJS, DIAS_LUN_SAB)
 DIAS_GRACIA_ESTUDIANTE = 30
 
 NIVEL_PRIMARIA = "PRIMARIA"
@@ -269,6 +274,8 @@ class Asistencia(Base):
     )
     hora_escaneo_real: Mapped[datetime] = mapped_column(DateTime, nullable=False, index=True)
     hora_computable: Mapped[time] = mapped_column(Time, nullable=False)
+    hora_fin_efectiva: Mapped[time | None] = mapped_column(Time, nullable=True)
+    motivo_ajuste: Mapped[str | None] = mapped_column(String(200), nullable=True)
     estado: Mapped[str] = mapped_column(String(20), nullable=False, default=ESTADO_PUNTUAL)
     detalle: Mapped[str] = mapped_column(String(200), nullable=False, default="")
     # Pago: la asistencia nace pendiente y se marca al registrar el pago del periodo.
@@ -356,8 +363,8 @@ class AsignacionDocente(Base):
     docente_id: Mapped[int] = mapped_column(
         ForeignKey("docentes.id", ondelete="CASCADE"), nullable=False, index=True
     )
-    modulo_id: Mapped[int] = mapped_column(
-        ForeignKey("modulos.id", ondelete="CASCADE"), nullable=False, index=True
+    modulo_id: Mapped[int | None] = mapped_column(
+        ForeignKey("modulos.id", ondelete="CASCADE"), nullable=True, index=True
     )
     horario_id: Mapped[int] = mapped_column(
         ForeignKey("horarios.id", ondelete="CASCADE"), nullable=False, index=True
@@ -370,13 +377,17 @@ class AsignacionDocente(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=datetime.utcnow)
 
     docente: Mapped[Docente] = relationship(back_populates="asignaciones", lazy="joined")
-    modulo: Mapped[Modulo] = relationship(back_populates="asignaciones", lazy="joined")
+    modulo: Mapped[Modulo | None] = relationship(back_populates="asignaciones", lazy="joined")
     horario: Mapped[Horario] = relationship(back_populates="asignaciones", lazy="joined")
     estudiantes: Mapped[list["Estudiante"]] = relationship(back_populates="asignacion")
 
     @property
     def etiqueta_bloque(self) -> str:
-        mod = self.modulo.nombre if self.modulo else "Módulo"
+        mod = (
+            self.modulo.nombre
+            if self.modulo
+            else ("Neurokids" if self.programa == PROGRAMA_NEUROKIDS else "Módulo")
+        )
         hor = self.horario.rango_texto if self.horario else "Horario"
         return f"{mod} | {hor}"
 
@@ -409,6 +420,8 @@ class Estudiante(Base):
     )
     apoderado_nombre: Mapped[str] = mapped_column(String(160), nullable=False, default="")
     apoderado_telefono: Mapped[str] = mapped_column(String(40), nullable=False, default="")
+    apoderado_2_nombre: Mapped[str | None] = mapped_column(String(150), nullable=True)
+    telefono_apoderado_2: Mapped[str | None] = mapped_column(String(30), nullable=True)
     fecha_comienzo: Mapped[date] = mapped_column(Date, nullable=False)
     fecha_finalizacion: Mapped[date] = mapped_column(Date, nullable=False, index=True)
     docente_id: Mapped[int | None] = mapped_column(
@@ -422,11 +435,20 @@ class Estudiante(Base):
     )
     qr_activo: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, index=True)
     genera_acta_recojo: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    dias_asistencia: Mapped[str] = mapped_column(String(20), nullable=False, default=DIAS_LMV)
+    es_avance_doble: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    horario_extra_id: Mapped[int | None] = mapped_column(
+        ForeignKey("horarios.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    dias_horario_extra: Mapped[str | None] = mapped_column(String(20), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=datetime.utcnow)
 
     docente: Mapped[Docente | None] = relationship(back_populates="estudiantes", lazy="joined")
     asignacion: Mapped[AsignacionDocente | None] = relationship(
         back_populates="estudiantes", lazy="joined"
+    )
+    horario_extra: Mapped[Horario | None] = relationship(
+        foreign_keys=[horario_extra_id], lazy="joined"
     )
     asistencias: Mapped[list["AsistenciaEstudiante"]] = relationship(
         back_populates="estudiante", cascade="all, delete-orphan"
@@ -454,6 +476,8 @@ class Estudiante(Base):
     def modulo_nombre(self) -> str:
         if self.asignacion and self.asignacion.modulo:
             return self.asignacion.modulo.nombre
+        if self.asignacion and self.asignacion.programa == PROGRAMA_NEUROKIDS:
+            return "Neurokids (Sin módulo)"
         return "Sin módulo"
 
     @property
@@ -481,6 +505,13 @@ class AsistenciaEstudiante(Base):
     asignacion_id: Mapped[int | None] = mapped_column(
         ForeignKey("asignaciones_docente.id", ondelete="SET NULL"), nullable=True, index=True
     )
+    horario_id: Mapped[int | None] = mapped_column(
+        ForeignKey("horarios.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    registrado_por_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    registrado_por_rol: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    registrado_por_nombre: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    es_recuperacion: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     fecha: Mapped[date] = mapped_column(Date, nullable=False, index=True)
     hora_escaneo: Mapped[time | None] = mapped_column(Time, nullable=True)
     estado: Mapped[str] = mapped_column(
@@ -491,6 +522,7 @@ class AsistenciaEstudiante(Base):
     estudiante: Mapped[Estudiante] = relationship(back_populates="asistencias", lazy="joined")
     docente: Mapped[Docente | None] = relationship(lazy="joined")
     asignacion: Mapped[AsignacionDocente | None] = relationship(lazy="joined")
+    horario: Mapped[Horario | None] = relationship(lazy="joined")
 
 
 class Examen(Base):

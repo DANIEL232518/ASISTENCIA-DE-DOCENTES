@@ -277,24 +277,38 @@ async def main() -> None:
                     "saldo": 80,
                     "apoderado_nombre": "María Paredes",
                     "apoderado_telefono": "966555444",
+                    "apoderado_2_nombre": "Carlos Quispe (Papá)",
+                    "telefono_apoderado_2": "966111222",
                     "fecha_comienzo": hoy.isoformat(),
                     "fecha_finalizacion": (hoy + timedelta(days=30)).isoformat(),
                     "asignacion_id": asig_nk,
                     "genera_acta_recojo": True,
                 },
             )
-            check("matricular estudiante NEUROKIDS con acta recojo", r.status_code == 201 and r.json()["programa"] == "NEUROKIDS" and r.json()["genera_acta_recojo"] is True, r.text[:140])
+            check(
+                "matricular estudiante NEUROKIDS con 2 teléfonos y acta recojo",
+                r.status_code == 201
+                and r.json()["programa"] == "NEUROKIDS"
+                and r.json()["genera_acta_recojo"] is True
+                and r.json()["telefono_apoderado_2"] == "966111222"
+                and r.json()["qr_token"].startswith("EST-")
+                and "966555444" not in r.json()["qr_token"]
+                and "966111222" not in r.json()["qr_token"],
+                r.text[:140],
+            )
             est_nk = r.json()
             CREADOS["estudiantes"].append(est_nk["id"])
 
             r = await c.get(f"/api/estudiantes/{est_nk['id']}/acta-compromiso", headers=h_dir)
             check(
-                "GET acta-compromiso A4 contiene tolerancia 15 min y datos del menor/apoderado",
+                "GET acta-compromiso A4 contiene ambos teléfonos, tolerancia 15 min y datos del menor",
                 r.status_code == 200
                 and "Acta de Compromiso" in r.text
                 and "Neurokids" in r.text
                 and "Valentina" in r.text
                 and "María Paredes" in r.text
+                and "966555444" in r.text
+                and "966111222" in r.text
                 and "04:15 p. m." in r.text,
                 f"status={r.status_code}",
             )
@@ -495,12 +509,22 @@ async def main() -> None:
                 str(len(bloques_doc)),
             )
 
-            r = await c.post(
+            r_nk_man = await c.post(
                 "/api/portal/asistencias/manual",
                 headers=h_doc_a,
                 json={"estudiante_id": est_nk["id"], "estado": "PRESENTE", "asignacion_id": asig_nk},
             )
-            check("Docente A pasa lista (manual 1-toque) en Neurokids -> 200", r.status_code == 200 and r.json()["estado"] == "PRESENTE", r.text[:120])
+            r_nk_ex = await c.post(
+                "/api/portal/examenes",
+                headers=h_doc_a,
+                json={"titulo": "Test NK", "fecha_evaluacion": hoy.isoformat(), "asignacion_id": asig_nk},
+            )
+            r_nk_ll = await c.get("/api/academico/llamar-lista", headers=h_dir, params={"programa": "NEUROKIDS"})
+            check(
+                "rechazar asistencia estudiantil y examen en NEUROKIDS -> 422",
+                r_nk_man.status_code == 422 and r_nk_ex.status_code == 422 and r_nk_ll.status_code == 422,
+                f"man={r_nk_man.status_code} ex={r_nk_ex.status_code} ll={r_nk_ll.status_code}",
+            )
 
             r = await c.get("/api/portal/alumnos", headers=h_doc_a, params={"asignacion_id": asig_a1})
             alumnos_a1 = r.json()
@@ -629,6 +653,20 @@ async def main() -> None:
                 and any(n["estudiante_id"] == est_vig["id"] and abs(n["nota"] - 18.5) < 0.01 for n in notas_dir),
                 f"status={r.status_code} notas={len(notas_dir)}",
             )
+            r_dir_edit = await c.put(
+                f"/api/academico/examenes/{ex_id}/notas",
+                headers=h_dir,
+                json={"notas": [{"estudiante_id": est_vig["id"], "nota": 19.0}]},
+            )
+            r_imp_notas = await c.get(f"/api/academico/examenes/{ex_id}/imprimible?autoprint=0", headers=h_dir)
+            check(
+                "Dirección edita notas y genera vista PDF imprimible de notas -> 200",
+                r_dir_edit.status_code == 200
+                and r_imp_notas.status_code == 200
+                and "Neurociencias" in r_imp_notas.text
+                and "19.0" in r_imp_notas.text,
+                f"edit={r_dir_edit.status_code} pdf={r_imp_notas.status_code}",
+            )
             r = await c.get("/api/academico/examenes", headers=h_doc_a)
             check("DOCENTE no accede al listado de Dirección -> 403", r.status_code == 403, str(r.status_code))
             r = await c.get("/api/academico/examenes", headers=h_adm)
@@ -704,6 +742,123 @@ async def main() -> None:
                 check("estudiante importado asignado correctamente", r.json()[0]["docente_id"] == doc_a_id, str(r.json()[0]["docente_id"]))
             else:
                 check("estudiante importado encontrado", False, str(r.status_code))
+
+            # 10. Módulo opcional en Neurokids, Avance Doble y Llamar Lista compartido
+            r = await c.post(
+                "/api/asignaciones",
+                headers=h_dir,
+                json={"programa": "MATEMATICAS", "docente_id": doc_b_id, "modulo_id": None, "horario_id": hor_2},
+            )
+            check("rechazar asignación en MATEMATICAS sin módulo -> 422", r.status_code == 422, str(r.status_code))
+
+            r = await c.post(
+                "/api/asignaciones",
+                headers=h_dir,
+                json={"programa": "NEUROKIDS", "docente_id": doc_b_id, "modulo_id": None, "horario_id": hor_2, "capacidad_maxima": 10},
+            )
+            check(
+                "permitir asignación en NEUROKIDS con modulo_id=None -> 201",
+                r.status_code == 201 and r.json()["modulo_id"] is None,
+                r.text[:120],
+            )
+            asig_nk_sin_mod = r.json()["id"]
+            CREADOS["asignaciones"].append(asig_nk_sin_mod)
+
+            r = await c.post(
+                "/api/estudiantes",
+                headers=h_dir,
+                json={
+                    "programa": "MATEMATICAS",
+                    "nombres": "Diego",
+                    "apellidos": f"AvanceDoble {MARCA}",
+                    "nivel": "SECUNDARIA",
+                    "grado": "3° Secundaria",
+                    "fecha_comienzo": hoy.isoformat(),
+                    "fecha_finalizacion": (hoy + timedelta(days=30)).isoformat(),
+                    "asignacion_id": asig_a2,
+                    "dias_asistencia": "LUN_SAB",
+                    "es_avance_doble": True,
+                    "horario_extra_id": hor_1,
+                    "dias_horario_extra": "LMV",
+                },
+            )
+            check(
+                "matricular estudiante Avance Doble (LUN_SAB + horario_extra_id)",
+                r.status_code == 201 and r.json()["es_avance_doble"] is True and r.json()["dias_asistencia"] == "LUN_SAB",
+                r.text[:140],
+            )
+            est_doble = r.json()
+            CREADOS["estudiantes"].append(est_doble["id"])
+
+            # Doble asistencia en el mismo día en 2 turnos distintos (hor_2 y hor_1)
+            r1 = await c.post(
+                "/api/portal/asistencias/escaneo",
+                headers=h_doc_a,
+                json={"qr_token": est_doble["qr_token"], "estado": "PRESENTE", "horario_id": hor_2},
+            )
+            r2 = await c.post(
+                "/api/portal/asistencias/escaneo",
+                headers=h_doc_a,
+                json={"qr_token": est_doble["qr_token"], "estado": "PRESENTE", "horario_id": hor_1},
+            )
+            r_dup = await c.post(
+                "/api/portal/asistencias/escaneo",
+                headers=h_doc_a,
+                json={"qr_token": est_doble["qr_token"], "estado": "PRESENTE", "horario_id": hor_1},
+            )
+            check(
+                "doble asistencia válida en mismo día (2 turnos distintos) + 409 duplicado en mismo turno",
+                r1.status_code == 200 and r2.status_code == 200 and r_dup.status_code == 409,
+                f"t1={r1.status_code} t2={r2.status_code} dup={r_dup.status_code}",
+            )
+
+            # Llamar Lista compartido en MATEMATICAS por ADMIN, DIRECTORA y DOCENTE + PDF imprimible
+            if h_adm:
+                r_adm_ll = await c.get(
+                    "/api/academico/llamar-lista",
+                    headers=h_adm,
+                    params={"programa": "MATEMATICAS", "fecha": hoy.isoformat(), "horario_id": hor_2},
+                )
+                r_adm_mark = await c.post(
+                    "/api/academico/llamar-lista/marcar",
+                    headers=h_adm,
+                    json={"estudiante_id": est_doble["id"], "horario_id": hor_2, "fecha": hoy.isoformat(), "estado": "TARDANZA"},
+                )
+                check(
+                    "Llamar Lista por ADMIN (Secretaría) -> 200",
+                    r_adm_ll.status_code == 200 and r_adm_mark.status_code == 200 and "Secretaría" in r_adm_mark.json()["registrado_por_nombre"],
+                    r_adm_mark.text[:120],
+                )
+
+            r_dir_mark = await c.post(
+                "/api/academico/llamar-lista/marcar",
+                headers=h_dir,
+                json={"estudiante_id": est_doble["id"], "horario_id": hor_3, "fecha": hoy.isoformat(), "estado": "PRESENTE", "es_recuperacion": True},
+            )
+            check(
+                "Llamar Lista (recuperación) por DIRECTORA -> 200",
+                r_dir_mark.status_code == 200 and r_dir_mark.json()["es_recuperacion"] is True and "Dirección" in r_dir_mark.json()["registrado_por_nombre"],
+                r_dir_mark.text[:120],
+            )
+
+            r_doc_mark = await c.post(
+                "/api/academico/llamar-lista/marcar",
+                headers=h_doc_a,
+                json={"estudiante_id": est_doble["id"], "horario_id": hor_1, "fecha": hoy.isoformat(), "estado": "PRESENTE"},
+            )
+            r_imp_asist = await c.get(
+                "/api/academico/asistencias/imprimible",
+                headers=h_dir,
+                params={"programa": "MATEMATICAS", "fecha": hoy.isoformat(), "horario_id": hor_1, "autoprint": "0"},
+            )
+            check(
+                "Llamar Lista por DOCENTE + vista PDF imprimible de asistencia -> 200",
+                r_doc_mark.status_code == 200
+                and "Coach" in r_doc_mark.json()["registrado_por_nombre"]
+                and r_imp_asist.status_code == 200
+                and "Reporte de Asistencia" in r_imp_asist.text,
+                f"doc={r_doc_mark.status_code} pdf={r_imp_asist.status_code}",
+            )
 
         finally:
             if h_dir:

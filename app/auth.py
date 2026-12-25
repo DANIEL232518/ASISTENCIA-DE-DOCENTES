@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import time as time_mod
+from collections import deque
 from datetime import datetime, timedelta
 from typing import Optional
 
@@ -22,6 +24,61 @@ COOKIE_NAME = "asistencia_token"
 
 # bcrypt trunca a 72 bytes: recortamos la contraseña codificada en UTF-8.
 _MAX_PW = 72
+DUMMY_PASSWORD_HASH = bcrypt.hashpw(b" dummy-timing-guard ", bcrypt.gensalt(rounds=12)).decode("utf-8")
+
+# Protección ligera en memoria contra fuerza bruta en /api/auth/login
+_LOGIN_WINDOW_SEG = 300.0
+_LOGIN_MAX_FALLOS = int(os.getenv("LOGIN_MAX_FALLOS", "12"))
+_LOGIN_FALLOS: dict[str, deque[float]] = {}
+
+
+def ip_cliente(request: Request) -> str:
+    xff = request.headers.get("x-forwarded-for", "")
+    if xff:
+        return xff.split(",")[0].strip()[:64] or "unknown"
+    return (request.client.host if request.client else "unknown")[:64]
+
+
+def es_peticion_segura(request: Request) -> bool:
+    proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    return request.url.scheme == "https" or proto == "https"
+
+
+def verificar_limite_login(ip: str) -> None:
+    ahora_ts = time_mod.monotonic()
+    cola = _LOGIN_FALLOS.get(ip)
+    if not cola:
+        return
+    while cola and (ahora_ts - cola[0]) > _LOGIN_WINDOW_SEG:
+        cola.popleft()
+    if not cola:
+        _LOGIN_FALLOS.pop(ip, None)
+        return
+    if len(cola) >= _LOGIN_MAX_FALLOS:
+        espera = max(1, int(_LOGIN_WINDOW_SEG - (ahora_ts - cola[0])))
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Demasiados intentos fallidos. Espera unos minutos antes de volver a intentar.",
+            headers={"Retry-After": str(espera)},
+        )
+
+
+def registrar_fallo_login(ip: str) -> None:
+    ahora_ts = time_mod.monotonic()
+    if len(_LOGIN_FALLOS) > 512:
+        expiradas = [
+            k for k, q in _LOGIN_FALLOS.items() if not q or (ahora_ts - q[-1]) > _LOGIN_WINDOW_SEG
+        ]
+        for k in expiradas:
+            _LOGIN_FALLOS.pop(k, None)
+    cola = _LOGIN_FALLOS.setdefault(ip, deque())
+    while cola and (ahora_ts - cola[0]) > _LOGIN_WINDOW_SEG:
+        cola.popleft()
+    cola.append(ahora_ts)
+
+
+def limpiar_fallos_login(ip: str) -> None:
+    _LOGIN_FALLOS.pop(ip, None)
 
 
 def _clave_bcrypt(password: str) -> bytes:
@@ -156,5 +213,17 @@ async def requiere_docente(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Esta sección pertenece al Portal del Docente.",
+        )
+    return usuario
+
+
+async def requiere_cualquier_usuario(
+    usuario: Usuario | Docente = Depends(get_usuario_actual),
+) -> Usuario | Docente:
+    """Permite acceso a Dirección, Secretaría (ADMIN) y Coach/Docente (DOCENTE)."""
+    if usuario.rol not in (ROL_DIRECTORA, ROL_ADMIN, ROL_DOCENTE):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="No cuentas con permisos para esta acción.",
         )
     return usuario
