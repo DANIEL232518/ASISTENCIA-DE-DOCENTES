@@ -69,6 +69,9 @@ templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 MSG_NEUROKIDS_SOLO_MATRICULA = (
     "El programa Neurokids solo gestiona matrículas; no registra asistencias ni exámenes de alumnos."
 )
+MSG_NEUROKIDS_SIN_MODULO = (
+    "El programa Neurokids no utiliza módulos; asigna directamente al coach y horario."
+)
 
 
 def _asegurar_programa_matematicas(programa: str | None) -> None:
@@ -244,9 +247,9 @@ def _asignacion_out(
 
     prog = asig.programa or (asig.modulo.programa if asig.modulo else PROGRAMA_MATEMATICAS)
     mod_nombre = (
-        asig.modulo.nombre
-        if asig.modulo
-        else ("Neurokids (Sin módulo)" if prog == PROGRAMA_NEUROKIDS else "Sin módulo")
+        "Neurokids"
+        if prog == PROGRAMA_NEUROKIDS
+        else (asig.modulo.nombre if asig.modulo else "Sin módulo")
     )
 
     return schemas.AsignacionOut(
@@ -591,11 +594,12 @@ async def crear_modulo(
     db: AsyncSession = Depends(get_db),
     _u: Usuario = Depends(requiere_directora),
 ) -> schemas.ModuloOut:
-    nivel = NIVEL_PRIMARIA if datos.programa == PROGRAMA_NEUROKIDS else datos.nivel
+    if datos.programa == PROGRAMA_NEUROKIDS:
+        raise HTTPException(status_code=422, detail=MSG_NEUROKIDS_SIN_MODULO)
     m = Modulo(
         nombre=datos.nombre.strip(),
         programa=datos.programa,
-        nivel=nivel,
+        nivel=datos.nivel,
         descripcion=datos.descripcion.strip(),
         activo=datos.activo,
         created_at=ahora_lima(),
@@ -618,11 +622,8 @@ async def editar_modulo(
         raise HTTPException(status_code=404, detail="Módulo no encontrado.")
     cambios = datos.model_dump(exclude_unset=True)
     nuevo_prog = cambios.get("programa", m.programa)
-    nuevo_niv = cambios.get("nivel", m.nivel)
-    if nuevo_prog == PROGRAMA_NEUROKIDS and nuevo_niv != NIVEL_PRIMARIA:
-        raise HTTPException(
-            status_code=422, detail="El programa Neurokids es exclusivo para nivel Primaria."
-        )
+    if nuevo_prog == PROGRAMA_NEUROKIDS:
+        raise HTTPException(status_code=422, detail=MSG_NEUROKIDS_SIN_MODULO)
     for k, v in cambios.items():
         setattr(m, k, v.strip() if isinstance(v, str) else v)
     await db.commit()
@@ -723,12 +724,18 @@ async def crear_asignacion(
 
     programa = datos.programa or PROGRAMA_MATEMATICAS
     mod: Modulo | None = None
-    if datos.modulo_id is not None:
-        mod = await db.get(Modulo, datos.modulo_id)
+    modulo_id_final = datos.modulo_id
+    if programa == PROGRAMA_NEUROKIDS:
+        if modulo_id_final is not None:
+            raise HTTPException(status_code=422, detail=MSG_NEUROKIDS_SIN_MODULO)
+    elif modulo_id_final is not None:
+        mod = await db.get(Modulo, modulo_id_final)
         if mod is None:
             raise HTTPException(status_code=404, detail="Módulo no encontrado.")
         programa = mod.programa or programa
-    elif programa != PROGRAMA_NEUROKIDS:
+        if programa == PROGRAMA_NEUROKIDS:
+            raise HTTPException(status_code=422, detail=MSG_NEUROKIDS_SIN_MODULO)
+    else:
         raise HTTPException(
             status_code=422,
             detail="En el programa Matemáticas es obligatorio seleccionar un módulo.",
@@ -739,7 +746,7 @@ async def crear_asignacion(
 
     asig = AsignacionDocente(
         docente_id=datos.docente_id,
-        modulo_id=datos.modulo_id,
+        modulo_id=modulo_id_final,
         horario_id=datos.horario_id,
         programa=programa,
         capacidad_maxima=datos.capacidad_maxima,
@@ -768,19 +775,22 @@ async def editar_asignacion(
     nuevo_hor = cambios.get("horario_id", asig.horario_id)
     nuevo_act = cambios.get("activo", asig.activo)
 
-    if "modulo_id" in cambios:
+    prog_obj = cambios.get("programa", asig.programa or PROGRAMA_MATEMATICAS)
+    if prog_obj == PROGRAMA_NEUROKIDS:
+        if cambios.get("modulo_id") is not None:
+            raise HTTPException(status_code=422, detail=MSG_NEUROKIDS_SIN_MODULO)
+        cambios["modulo_id"] = None
+    elif "modulo_id" in cambios:
         if cambios["modulo_id"] is not None:
             mod = await db.get(Modulo, cambios["modulo_id"])
             if mod is None:
                 raise HTTPException(status_code=404, detail="Módulo no encontrado.")
             cambios["programa"] = mod.programa
         else:
-            prog_obj = cambios.get("programa", asig.programa or PROGRAMA_MATEMATICAS)
-            if prog_obj != PROGRAMA_NEUROKIDS:
-                raise HTTPException(
-                    status_code=422,
-                    detail="En el programa Matemáticas es obligatorio seleccionar un módulo.",
-                )
+            raise HTTPException(
+                status_code=422,
+                detail="En el programa Matemáticas es obligatorio seleccionar un módulo.",
+            )
 
     if nuevo_act:
         await _validar_cruce_docente(db, nuevo_doc, nuevo_hor, ignorar_id=asig.id)
@@ -3049,6 +3059,228 @@ async def reporte_notas_imprimible(
             "promedio": promedio,
             "autoprint": autoprint,
             "fecha_emision": ahora_lima().strftime("%d/%m/%Y %H:%M"),
+        },
+    )
+    respuesta.headers["Cache-Control"] = "no-store"
+    return respuesta
+
+
+# ===========================================================================
+# 5. ORDEN DE MÉRITO Y DIPLOMAS DE FIN DE CICLO (SOLO MATEMÁTICAS)
+# ===========================================================================
+def _etiqueta_puesto(puesto: int) -> str:
+    especiales = {1: "1er Puesto", 2: "2do Puesto", 3: "3er Puesto"}
+    return especiales.get(puesto, f"{puesto}° Puesto")
+
+
+async def _calcular_cuadro_merito(
+    db: AsyncSession,
+    desde: Optional[date] = None,
+    hasta: Optional[date] = None,
+    nivel: Optional[str] = None,
+    grado: Optional[str] = None,
+    docente_id: Optional[int] = None,
+    asignacion_id: Optional[int] = None,
+) -> list[dict]:
+    stmt = (
+        select(
+            Estudiante.id,
+            func.count(Calificacion.id).label("cnt"),
+            func.avg(Calificacion.nota).label("prom"),
+            func.max(Calificacion.nota).label("nota_max"),
+            func.max(Examen.fecha_evaluacion).label("ultima"),
+        )
+        .join(Calificacion, Calificacion.estudiante_id == Estudiante.id)
+        .join(Examen, Calificacion.examen_id == Examen.id)
+        .where(Estudiante.programa == PROGRAMA_MATEMATICAS)
+        .group_by(Estudiante.id)
+    )
+    if desde:
+        stmt = stmt.where(Examen.fecha_evaluacion >= desde)
+    if hasta:
+        stmt = stmt.where(Examen.fecha_evaluacion <= hasta)
+    if nivel:
+        stmt = stmt.where(Estudiante.nivel == nivel.strip().upper())
+    if grado:
+        stmt = stmt.where(Estudiante.grado == grado.strip())
+    if docente_id:
+        stmt = stmt.where(Estudiante.docente_id == docente_id)
+    if asignacion_id:
+        stmt = stmt.where(Estudiante.asignacion_id == asignacion_id)
+
+    agregados = (await db.execute(stmt)).all()
+    if not agregados:
+        return []
+
+    est_ids = [int(r.id) for r in agregados]
+    estudiantes_map = {
+        e.id: e
+        for e in (await db.scalars(select(Estudiante).where(Estudiante.id.in_(est_ids)))).all()
+    }
+
+    filas: list[dict] = []
+    for r in agregados:
+        est = estudiantes_map.get(int(r.id))
+        if est is None:
+            continue
+        prom = round(float(r.prom or 0.0), 2)
+        filas.append(
+            {
+                "estudiante_id": est.id,
+                "numero_matricula": est.numero_matricula,
+                "nombre_completo": est.nombre_completo,
+                "nivel": est.nivel or NIVEL_PRIMARIA,
+                "grado": est.grado,
+                "modulo_nombre": est.modulo_nombre,
+                "horario_texto": est.horario_texto,
+                "docente_id": est.docente_id,
+                "docente_nombre": est.docente_nombre,
+                "cantidad_examenes": int(r.cnt or 0),
+                "promedio": prom,
+                "nota_maxima": round(float(r.nota_max or 0.0), 2),
+                "ultima_evaluacion": r.ultima.isoformat() if r.ultima else "",
+            }
+        )
+
+    filas.sort(
+        key=lambda x: (-x["promedio"], -x["cantidad_examenes"], -x["nota_maxima"], x["nombre_completo"].casefold())
+    )
+    for idx, item in enumerate(filas, start=1):
+        item["puesto"] = idx
+        item["puesto_etiqueta"] = _etiqueta_puesto(idx)
+        item["califica_diploma"] = idx <= 3
+    return filas
+
+
+@router.get("/api/academico/merito")
+async def cuadro_merito_matematicas(
+    programa: schemas.Programa = Query(PROGRAMA_MATEMATICAS),
+    desde: Optional[date] = Query(None),
+    hasta: Optional[date] = Query(None),
+    nivel: Optional[str] = Query(None),
+    grado: Optional[str] = Query(None),
+    docente_id: Optional[int] = Query(None),
+    asignacion_id: Optional[int] = Query(None),
+    db: AsyncSession = Depends(get_db),
+    actor: Usuario | Docente = Depends(requiere_cualquier_usuario),
+) -> dict:
+    """Cuadro de mérito de fin de ciclo basado en el promedio de notas (solo Matemáticas)."""
+    _asegurar_programa_matematicas(programa)
+    doc_filtro = actor.id if actor.rol == ROL_DOCENTE else docente_id
+    ranking = await _calcular_cuadro_merito(
+        db,
+        desde=desde,
+        hasta=hasta,
+        nivel=nivel,
+        grado=grado,
+        docente_id=doc_filtro,
+        asignacion_id=asignacion_id,
+    )
+    anio = hoy_lima().year
+    return {
+        "programa": PROGRAMA_MATEMATICAS,
+        "ciclo_sugerido": f"Ciclo Académico {anio}",
+        "total_evaluados": len(ranking),
+        "podio": ranking[:3],
+        "ranking": ranking,
+    }
+
+
+@router.get("/api/academico/diploma/{estudiante_id}", response_class=HTMLResponse)
+async def diploma_merito_estudiante(
+    estudiante_id: int,
+    request: Request,
+    puesto: Optional[int] = Query(None, ge=1, le=500),
+    ciclo: Optional[str] = Query(None, max_length=120),
+    desde: Optional[date] = Query(None),
+    hasta: Optional[date] = Query(None),
+    autoprint: bool = Query(True),
+    db: AsyncSession = Depends(get_db),
+    actor: Usuario | Docente = Depends(requiere_cualquier_usuario),
+) -> HTMLResponse:
+    """Genera Diploma de Honor A4 horizontal por orden de mérito con marca de agua institucional."""
+    est = await db.get(Estudiante, estudiante_id)
+    if est is None:
+        raise HTTPException(status_code=404, detail="Estudiante no encontrado.")
+    _asegurar_programa_matematicas(est.programa)
+    if actor.rol == ROL_DOCENTE and est.docente_id != actor.id:
+        raise HTTPException(status_code=403, detail="Este estudiante pertenece a otro docente.")
+
+    ranking = await _calcular_cuadro_merito(
+        db,
+        desde=desde,
+        hasta=hasta,
+        docente_id=actor.id if actor.rol == ROL_DOCENTE else None,
+    )
+    fila = next((x for x in ranking if x["estudiante_id"] == est.id), None)
+    if fila is None:
+        raise HTTPException(
+            status_code=400,
+            detail="El estudiante aún no registra notas calificadas para emitir un diploma de mérito.",
+        )
+
+    puesto_final = puesto or fila["puesto"]
+    datos_diploma = dict(fila)
+    datos_diploma["puesto"] = puesto_final
+    datos_diploma["puesto_etiqueta"] = _etiqueta_puesto(puesto_final)
+    ciclo_txt = (ciclo or "").strip() or f"Ciclo Académico {hoy_lima().year}"
+
+    respuesta = templates.TemplateResponse(
+        "diploma_merito.html",
+        {
+            "request": request,
+            "titulo_pagina": f"Diploma de Honor · {est.nombre_completo}",
+            "diplomas": [datos_diploma],
+            "ciclo": ciclo_txt,
+            "fecha_emision": hoy_lima().strftime("%d/%m/%Y"),
+            "autoprint": autoprint,
+        },
+    )
+    respuesta.headers["Cache-Control"] = "no-store"
+    return respuesta
+
+
+@router.get("/api/academico/merito/diplomas-top", response_class=HTMLResponse)
+async def diplomas_top_merito(
+    request: Request,
+    limite: int = Query(3, ge=1, le=20),
+    ciclo: Optional[str] = Query(None, max_length=120),
+    desde: Optional[date] = Query(None),
+    hasta: Optional[date] = Query(None),
+    nivel: Optional[str] = Query(None),
+    grado: Optional[str] = Query(None),
+    docente_id: Optional[int] = Query(None),
+    asignacion_id: Optional[int] = Query(None),
+    autoprint: bool = Query(True),
+    db: AsyncSession = Depends(get_db),
+    _u: Usuario = Depends(requiere_direccion_o_admin),
+) -> HTMLResponse:
+    """Imprime en un solo documento A4 horizontal los diplomas de los primeros puestos del ciclo."""
+    ranking = await _calcular_cuadro_merito(
+        db,
+        desde=desde,
+        hasta=hasta,
+        nivel=nivel,
+        grado=grado,
+        docente_id=docente_id,
+        asignacion_id=asignacion_id,
+    )
+    seleccion = ranking[:limite]
+    if not seleccion:
+        raise HTTPException(
+            status_code=404,
+            detail="No existen estudiantes con notas en este filtro para emitir diplomas.",
+        )
+    ciclo_txt = (ciclo or "").strip() or f"Ciclo Académico {hoy_lima().year}"
+    respuesta = templates.TemplateResponse(
+        "diploma_merito.html",
+        {
+            "request": request,
+            "titulo_pagina": f"Diplomas Orden de Mérito (Top {len(seleccion)})",
+            "diplomas": seleccion,
+            "ciclo": ciclo_txt,
+            "fecha_emision": hoy_lima().strftime("%d/%m/%Y"),
+            "autoprint": autoprint,
         },
     )
     respuesta.headers["Cache-Control"] = "no-store"

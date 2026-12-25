@@ -474,10 +474,12 @@ class Estudiante(Base):
 
     @property
     def modulo_nombre(self) -> str:
+        if self.programa == PROGRAMA_NEUROKIDS or (
+            self.asignacion and self.asignacion.programa == PROGRAMA_NEUROKIDS
+        ):
+            return "Neurokids"
         if self.asignacion and self.asignacion.modulo:
             return self.asignacion.modulo.nombre
-        if self.asignacion and self.asignacion.programa == PROGRAMA_NEUROKIDS:
-            return "Neurokids (Sin módulo)"
         return "Sin módulo"
 
     @property

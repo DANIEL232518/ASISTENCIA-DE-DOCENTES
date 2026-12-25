@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{{ titulo_pagina }}</title>
+    <style>
+      @page {
+        size: A4 landscape;
+        margin: 10mm;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: #e2e8f0;
+        color: #0f172a;
+        font-family: Georgia, "Times New Roman", serif;
+      }
+      .toolbar {
+        max-width: 277mm;
+        margin: 12px auto 0;
+        padding: 0 8px;
+        display: flex;
+        justify-content: flex-end;
+        gap: 8px;
+        font-family: "Segoe UI", Roboto, Arial, sans-serif;
+      }
+      .btn {
+        border: 1px solid #cbd5e1;
+        background: #ffffff;
+        color: #0f172a;
+        padding: 8px 16px;
+        border-radius: 8px;
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .btn-primary {
+        border-color: #0f172a;
+        background: #0f172a;
+        color: #ffffff;
+      }
+      .diploma-page {
+        position: relative;
+        width: 277mm;
+        min-height: 190mm;
+        margin: 14px auto 24px;
+        background: #ffffff;
+        padding: 10mm;
+        box-shadow: 0 12px 32px rgba(15, 23, 42, 0.14);
+        overflow: hidden;
+        page-break-after: always;
+      }
+      .diploma-page:last-of-type {
+        page-break-after: auto;
+      }
+      .frame-outer {
+        position: relative;
+        width: 100%;
+        min-height: 170mm;
+        border: 4px solid #0f172a;
+        padding: 5px;
+      }
+      .frame-inner {
+        position: relative;
+        width: 100%;
+        min-height: 164mm;
+        border: 2px solid #b45309;
+        padding: 14mm 18mm 12mm;
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        text-align: center;
+      }
+      .frame-inner > *:not(.watermark) {
+        position: relative;
+        z-index: 1;
+      }
+      .watermark {
+        position: absolute;
+        top: 50%;
+        left: 50%;
+        transform: translate(-50%, -50%);
+        width: 310px;
+        opacity: 0.07;
+        pointer-events: none;
+        z-index: 0;
+        -webkit-print-color-adjust: exact;
+        print-color-adjust: exact;
+      }
+      .top-brand {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 14px;
+      }
+      .top-brand img {
+        width: 62px;
+        height: 62px;
+        border-radius: 10px;
+        object-fit: cover;
+      }
+      .inst-name {
+        margin: 0;
+        font-size: 22px;
+        font-weight: 700;
+        letter-spacing: 0.12em;
+        color: #0f172a;
+        text-transform: uppercase;
+      }
+      .inst-sub {
+        margin: 3px 0 0;
+        font-family: "Segoe UI", Roboto, Arial, sans-serif;
+        font-size: 11px;
+        letter-spacing: 0.14em;
+        text-transform: uppercase;
+        color: #475569;
+      }
+      .diploma-title {
+        margin: 12px 0 4px;
+        font-size: 32px;
+        font-weight: 700;
+        letter-spacing: 0.08em;
+        color: #0f172a;
+        text-transform: uppercase;
+      }
+      .merit-ribbon {
+        display: inline-block;
+        margin: 4px auto 12px;
+        padding: 5px 22px;
+        border: 1.5px solid #b45309;
+        background: #fffbeb;
+        color: #92400e;
+        font-family: "Segoe UI", Roboto, Arial, sans-serif;
+        font-size: 13px;
+        font-weight: 700;
+        letter-spacing: 0.1em;
+        text-transform: uppercase;
+        -webkit-print-color-adjust: exact;
+        print-color-adjust: exact;
+      }
+      .lead {
+        margin: 6px 0 4px;
+        font-size: 14px;
+        color: #334155;
+        font-style: italic;
+      }
+      .student-name {
+        margin: 4px auto 10px;
+        padding-bottom: 6px;
+        max-width: 82%;
+        border-bottom: 1.5px solid #94a3b8;
+        font-size: 28px;
+        font-weight: 700;
+        color: #0f172a;
+      }
+      .body-text {
+        margin: 0 auto;
+        max-width: 84%;
+        font-size: 14.5px;
+        line-height: 1.6;
+        color: #1e293b;
+      }
+      .meta-strip {
+        margin: 10px auto 0;
+        font-family: "Segoe UI", Roboto, Arial, sans-serif;
+        font-size: 11.5px;
+        color: #475569;
+      }
+      .signatures {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 60px;
+        max-width: 78%;
+        margin: 22px auto 0;
+        font-family: "Segoe UI", Roboto, Arial, sans-serif;
+      }
+      .sig-line {
+        border-top: 1px solid #0f172a;
+        padding-top: 6px;
+        font-size: 12px;
+        font-weight: 700;
+        color: #0f172a;
+      }
+      .sig-sub {
+        font-size: 11px;
+        color: #475569;
+        margin-top: 2px;
+      }
+      @media print {
+        body {
+          background: #ffffff;
+        }
+        .toolbar {
+          display: none !important;
+        }
+        .diploma-page {
+          margin: 0;
+          box-shadow: none;
+          width: 100%;
+          min-height: 186mm;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="toolbar">
+      <button type="button" class="btn" onclick="window.close()">Cerrar</button>
+      <button type="button" class="btn btn-primary" onclick="window.print()">Imprimir / Guardar PDF</button>
+    </div>
+
+    {% for d in diplomas %}
+    <article class="diploma-page">
+      <div class="frame-outer">
+        <div class="frame-inner">
+          <img src="/static/img/logo.png" class="watermark" alt="" />
+
+          <div>
+            <div class="top-brand">
+              <img src="/static/img/logo.png" alt="Logo Neurociencias" onerror="this.style.display='none'" />
+              <div style="text-align: left;">
+                <p class="inst-name">Neurociencias</p>
+                <p class="inst-sub">Sistema Neurocognitivo · Programa Matemáticas</p>
+              </div>
+            </div>
+
+            <h1 class="diploma-title">Diploma de Honor</h1>
+            <div class="merit-ribbon">Orden de Mérito · {{ d.puesto_etiqueta }}</div>
+          </div>
+
+          <div>
+            <p class="lead">Se otorga el presente reconocimiento académico al estudiante:</p>
+            <div class="student-name">{{ d.nombre_completo }}</div>
+            <p class="body-text">
+              Por su destacado desempeño académico al obtener el
+              <strong>{{ d.puesto_etiqueta }}</strong> en el
+              <strong>Programa de Matemáticas</strong> ({{ d.nivel }} · {{ d.grado }}),
+              al culminar el <strong>{{ ciclo }}</strong> con un promedio final de
+              <strong>{{ "%.2f"|format(d.promedio) }}</strong>.
+            </p>
+            <p class="meta-strip">
+              Matrícula: {{ d.numero_matricula }}
+              {% if d.modulo_nombre %} · {{ d.modulo_nombre }}{% endif %}
+              · Evaluaciones computadas: {{ d.cantidad_examenes }}
+              · Emitido el {{ fecha_emision }}
+            </p>
+          </div>
+
+          <div class="signatures">
+            <div>
+              <div class="sig-line">Dirección General</div>
+              <div class="sig-sub">Neurociencias · Sello Institucional</div>
+            </div>
+            <div>
+              <div class="sig-line">{{ d.docente_nombre }}</div>
+              <div class="sig-sub">Docente / Coordinación Académica</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </article>
+    {% endfor %}
+
+    {% if autoprint %}
+    <script>
+      window.addEventListener("load", function () {
+        setTimeout(function () { window.print(); }, 250);
+      });
+    </script>
+    {% endif %}
+  </body>
+</html>

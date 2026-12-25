@@ -253,11 +253,11 @@
               <div class="field-value">{{ estudiante.nivel }} · {{ estudiante.grado }}</div>
             </div>
             <div>
-              <div class="field-label">Programa / Módulo</div>
-              <div class="field-value">{{ programa_etiqueta }} · {{ modulo_nombre }}</div>
+              <div class="field-label">{% if estudiante.programa == "NEUROKIDS" %}Programa{% else %}Programa / Módulo{% endif %}</div>
+              <div class="field-value">{% if estudiante.programa == "NEUROKIDS" %}{{ programa_etiqueta }}{% else %}{{ programa_etiqueta }} · {{ modulo_nombre }}{% endif %}</div>
             </div>
             <div>
-              <div class="field-label">Docente a cargo</div>
+              <div class="field-label">{% if estudiante.programa == "NEUROKIDS" %}Coach a cargo{% else %}Docente a cargo{% endif %}</div>
               <div class="field-value">{{ docente_nombre }}</div>
             </div>
             <div>

@@ -445,8 +445,8 @@ class ModuloCreate(BaseModel):
 
     @model_validator(mode="after")
     def _nivel_neurokids(self):
-        if self.programa == "NEUROKIDS" and self.nivel != "PRIMARIA":
-            raise ValueError("El programa Neurokids es exclusivo para nivel Primaria.")
+        if self.programa == "NEUROKIDS":
+            raise ValueError("El programa Neurokids no utiliza módulos; asigna directamente al coach y horario.")
         return self
 
 

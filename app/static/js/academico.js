@@ -62,8 +62,8 @@
     }
     if ($('#progSub')) {
       $('#progSub').textContent = esNeuro
-        ? 'Exclusivo Primaria (1° a 6° Primaria) · Módulos Neurokids, vacantes en vivo, matrícula y actas.'
-        : 'Primaria y Secundaria · Módulos, vacantes en vivo, matrícula y actas de compromiso.';
+        ? 'Exclusivo Primaria (1° a 6° Primaria) · Horarios, vacantes por coach, matrícula y actas de recojo.'
+        : 'Primaria y Secundaria · Módulos, vacantes en vivo, matrícula, asistencias, exámenes y diplomas de mérito.';
     }
     if ($('#estFiltroNivelWrap')) {
       $('#estFiltroNivelWrap').hidden = esNeuro;
@@ -73,10 +73,18 @@
       $('#vacFiltroNivelWrap').hidden = esNeuro;
       if (esNeuro && $('#vacFiltroNivel')) $('#vacFiltroNivel').value = '';
     }
+    if ($('#btnTabProgVacantes')) {
+      $('#btnTabProgVacantes').textContent = esNeuro ? 'Vacantes y Horarios' : 'Vacantes, Módulos y Horarios';
+    }
+    if ($('#vacSubtitulo')) {
+      $('#vacSubtitulo').textContent = esNeuro
+        ? 'Control de aforo por horario y coach. Los alumnos vencidos liberan su cupo automáticamente.'
+        : 'Control de aforo por módulo, horario y docente. Los alumnos vencidos liberan su cupo automáticamente.';
+    }
+    if ($('#btnNuevoModulo')) $('#btnNuevoModulo').hidden = esNeuro;
+    if ($('#cardModulosVacantes')) $('#cardModulosVacantes').hidden = esNeuro;
     if ($('#modTituloCard')) {
-      $('#modTituloCard').textContent = esNeuro
-        ? 'Módulos de Neurokids (Primaria · opcional)'
-        : 'Módulos de Matemáticas (Primaria y Secundaria)';
+      $('#modTituloCard').textContent = 'Módulos de Matemáticas (Primaria y Secundaria)';
     }
     if ($('#btnNuevaAsignacion')) {
       $('#btnNuevaAsignacion').textContent = esNeuro
@@ -90,7 +98,8 @@
 
     if ($('#btnTabProgExamenes')) $('#btnTabProgExamenes').hidden = esNeuro;
     if ($('#btnTabProgLlamarLista')) $('#btnTabProgLlamarLista').hidden = esNeuro;
-    if (esNeuro && ['examenes', 'llamar-lista'].includes(acadState.subtabPrograma)) {
+    if ($('#btnTabProgMerito')) $('#btnTabProgMerito').hidden = esNeuro;
+    if (esNeuro && ['examenes', 'llamar-lista', 'merito'].includes(acadState.subtabPrograma)) {
       acadState.subtabPrograma = 'estudiantes';
     }
 
@@ -99,11 +108,13 @@
     if ($('#panelProgVacantes')) $('#panelProgVacantes').hidden = sub !== 'vacantes';
     if ($('#panelProgExamenes')) $('#panelProgExamenes').hidden = sub !== 'examenes';
     if ($('#panelProgLlamarLista')) $('#panelProgLlamarLista').hidden = sub !== 'llamar-lista';
+    if ($('#panelProgMerito')) $('#panelProgMerito').hidden = sub !== 'merito';
     [
       ['#btnTabProgEstudiantes', 'estudiantes'],
       ['#btnTabProgVacantes', 'vacantes'],
       ['#btnTabProgExamenes', 'examenes'],
       ['#btnTabProgLlamarLista', 'llamar-lista'],
+      ['#btnTabProgMerito', 'merito'],
     ].forEach(
       ([sel, nombre]) => {
         const boton = $(sel);
@@ -119,13 +130,14 @@
 
   async function cambiarSubtabPrograma(subtab) {
     const esNeuro = acadState.programaActivo === 'NEUROKIDS';
-    let destino = ['vacantes', 'examenes', 'llamar-lista'].includes(subtab) ? subtab : 'estudiantes';
-    if (esNeuro && ['examenes', 'llamar-lista'].includes(destino)) destino = 'estudiantes';
+    let destino = ['vacantes', 'examenes', 'llamar-lista', 'merito'].includes(subtab) ? subtab : 'estudiantes';
+    if (esNeuro && ['examenes', 'llamar-lista', 'merito'].includes(destino)) destino = 'estudiantes';
     acadState.subtabPrograma = destino;
     aplicarProgramaUI();
     if (acadState.subtabPrograma === 'vacantes') await cargarVacantes();
     else if (acadState.subtabPrograma === 'examenes') await cargarExamenesDireccion();
     else if (acadState.subtabPrograma === 'llamar-lista') await cargarLlamarListaDireccion();
+    else if (acadState.subtabPrograma === 'merito') await cargarCuadroMerito();
     else await cargarEstudiantes();
   }
 
@@ -264,9 +276,10 @@
     if (nivel && acadState.programaActivo !== 'NEUROKIDS') params.set('nivel', nivel);
     if (docId) params.set('docente_id', docId);
 
+    const esNeuro = acadState.programaActivo === 'NEUROKIDS';
     const [asignaciones, modulos, horarios] = await Promise.all([
       api(`/api/asignaciones?${params.toString()}`),
-      api(`/api/modulos?programa=${encodeURIComponent(acadState.programaActivo)}`),
+      esNeuro ? Promise.resolve([]) : api('/api/modulos?programa=MATEMATICAS'),
       api('/api/horarios'),
     ]);
     acadState.asignaciones = asignaciones;
@@ -314,7 +327,7 @@
                 <span class="badge-neutral">${esc(a.nivel)}</span>
                 ${a.requiere_acta_recojo ? '<span class="badge-tardanza">Acta 15m</span>' : ''}
               </div>
-              <p class="truncate text-base font-bold text-slate-900 dark:text-white">${esc(a.modulo_nombre)}</p>
+              <p class="truncate text-base font-bold text-slate-900 dark:text-white">${esc(a.programa === 'NEUROKIDS' ? `Neurokids · ${a.horario_nombre}` : a.modulo_nombre)}</p>
               <p class="text-xs font-semibold text-emerald-600 dark:text-emerald-400">${esc(a.horario_nombre)} · ${esc(a.horario_texto)}</p>
               <p class="mt-0.5 truncate text-xs text-slate-500 dark:text-slate-400">${a.programa === 'NEUROKIDS' ? 'Coach' : 'Docente'}: ${esc(a.docente_nombre)}</p>
             </div>
@@ -2035,6 +2048,121 @@
   }
 
   /* ------------------------------------------------------------------ */
+  /* Orden de Mérito y Diplomas de Fin de Ciclo (Solo Matemáticas)       */
+  /* ------------------------------------------------------------------ */
+  function paramsCuadroMerito() {
+    const p = new URLSearchParams({ programa: 'MATEMATICAS' });
+    const nivel = $('#meritoNivel') ? $('#meritoNivel').value : '';
+    const desde = $('#meritoDesde') ? $('#meritoDesde').value : '';
+    const hasta = $('#meritoHasta') ? $('#meritoHasta').value : '';
+    if (nivel) p.set('nivel', nivel);
+    if (desde) p.set('desde', desde);
+    if (hasta) p.set('hasta', hasta);
+    return p;
+  }
+
+  function textoWhatsAppMerito(ranking) {
+    const ciclo = ($('#meritoCiclo')?.value || 'Ciclo Académico 2026').trim();
+    const lineas = [
+      '*NEUROCIENCIAS — CUADRO DE MÉRITO*',
+      `Programa: Matemáticas | ${ciclo}`,
+      'Diplomas de Honor por Orden de Mérito:',
+      '',
+    ];
+    (ranking || []).slice(0, 10).forEach((r) => {
+      lineas.push(`${r.puesto_etiqueta}: ${r.nombre_completo} (${r.grado}) — Promedio: ${Number(r.promedio).toFixed(2)}`);
+    });
+    return lineas.join('\n');
+  }
+
+  function abrirDiplomaEstudiante(estudianteId, puesto) {
+    const ciclo = ($('#meritoCiclo')?.value || 'Ciclo Académico 2026').trim();
+    const p = new URLSearchParams({
+      puesto: String(puesto),
+      ciclo,
+      autoprint: '1',
+      access_token: TOKEN || '',
+    });
+    if ($('#meritoDesde')?.value) p.set('desde', $('#meritoDesde').value);
+    if ($('#meritoHasta')?.value) p.set('hasta', $('#meritoHasta').value);
+    window.open(`/api/academico/diploma/${estudianteId}?${p.toString()}`, '_blank', 'noopener');
+  }
+
+  async function cargarCuadroMerito() {
+    const tbody = $('#meritoTablaBody');
+    const podioEl = $('#meritoPodio');
+    if (!tbody) return;
+    try {
+      const data = await api(`/api/academico/merito?${paramsCuadroMerito().toString()}`);
+      const ranking = data.ranking || [];
+      acadState._meritoRanking = ranking;
+      if ($('#meritoResumen')) $('#meritoResumen').textContent = `${ranking.length} estudiante(s) evaluado(s)`;
+      if ($('#meritoVacio')) $('#meritoVacio').hidden = ranking.length > 0;
+
+      if (podioEl) {
+        const colores = [
+          'border-amber-300 bg-amber-50/70 dark:border-amber-800 dark:bg-amber-950/30',
+          'border-slate-300 bg-slate-50 dark:border-slate-700 dark:bg-slate-900',
+          'border-orange-200 bg-orange-50/50 dark:border-orange-900 dark:bg-orange-950/20',
+        ];
+        podioEl.innerHTML = (data.podio || [])
+          .map(
+            (r, i) => `
+          <div class="card border p-4 ${colores[i] || ''}">
+            <div class="flex items-center justify-between gap-2">
+              <span class="badge-puntual">${esc(r.puesto_etiqueta)}</span>
+              <span class="font-mono text-lg font-extrabold text-slate-900 dark:text-white">${Number(r.promedio).toFixed(2)}</span>
+            </div>
+            <p class="mt-2 truncate text-base font-bold text-slate-900 dark:text-white">${esc(r.nombre_completo)}</p>
+            <p class="text-xs text-slate-500 dark:text-slate-400">${esc(r.nivel)} · ${esc(r.grado)} · ${r.cantidad_examenes} eval.</p>
+            <button type="button" class="btn-primary mt-3 w-full !py-1.5 text-xs"
+                    data-diploma-est="${r.estudiante_id}" data-diploma-puesto="${r.puesto}">
+              Imprimir Diploma A4
+            </button>
+          </div>`
+          )
+          .join('');
+      }
+
+      tbody.innerHTML = ranking
+        .map(
+          (r) => `
+        <tr>
+          <td class="td whitespace-nowrap font-bold">
+            <span class="${r.puesto <= 3 ? 'badge-puntual' : 'badge-neutral'}">${esc(r.puesto_etiqueta)}</span>
+          </td>
+          <td class="td">
+            <p class="font-semibold text-slate-900 dark:text-white">${esc(r.nombre_completo)}</p>
+            <p class="font-mono text-[11px] text-slate-400">${esc(r.numero_matricula)}</p>
+          </td>
+          <td class="td text-xs">${esc(r.nivel)} · ${esc(r.grado)}</td>
+          <td class="td text-xs">
+            <p class="font-medium">${esc(r.modulo_nombre || 'Matemáticas')}</p>
+            <p class="text-slate-400">${esc(r.docente_nombre || '—')}</p>
+          </td>
+          <td class="td text-center text-xs font-semibold">${r.cantidad_examenes}</td>
+          <td class="td text-right font-mono text-sm font-extrabold text-emerald-700 dark:text-emerald-400">${Number(r.promedio).toFixed(2)}</td>
+          <td class="td text-right whitespace-nowrap">
+            <button type="button" class="btn-soft !px-2.5 !py-1 text-xs"
+                    data-diploma-est="${r.estudiante_id}" data-diploma-puesto="${r.puesto}">
+              Diploma A4
+            </button>
+          </td>
+        </tr>`
+        )
+        .join('');
+
+      $$('[data-diploma-est]', $('#panelProgMerito')).forEach((btn) => {
+        btn.addEventListener('click', () =>
+          abrirDiplomaEstudiante(Number(btn.dataset.diplomaEst), Number(btn.dataset.diplomaPuesto))
+        );
+      });
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
   /* Enlazado de eventos                                                 */
   /* ------------------------------------------------------------------ */
   function enlazar() {
@@ -2055,6 +2183,36 @@
     }
     if ($('#btnTabProgLlamarLista')) {
       $('#btnTabProgLlamarLista').addEventListener('click', () => cambiarSubtabPrograma('llamar-lista'));
+    }
+    if ($('#btnTabProgMerito')) {
+      $('#btnTabProgMerito').addEventListener('click', () => cambiarSubtabPrograma('merito'));
+    }
+    ['#meritoNivel', '#meritoDesde', '#meritoHasta'].forEach((sel) => {
+      if ($(sel)) $(sel).addEventListener('change', () => cargarCuadroMerito());
+    });
+    if ($('#btnMeritoDiplomasTop')) {
+      $('#btnMeritoDiplomasTop').addEventListener('click', () => {
+        const p = paramsCuadroMerito();
+        p.set('limite', '3');
+        p.set('ciclo', ($('#meritoCiclo')?.value || 'Ciclo Académico 2026').trim());
+        p.set('autoprint', '1');
+        p.set('access_token', TOKEN || '');
+        window.open(`/api/academico/merito/diplomas-top?${p.toString()}`, '_blank', 'noopener');
+      });
+    }
+    if ($('#btnMeritoWhatsApp')) {
+      $('#btnMeritoWhatsApp').addEventListener('click', () => {
+        const rk = acadState._meritoRanking || [];
+        if (!rk.length) return toast('No hay estudiantes calificados en el cuadro de mérito.', 'warn');
+        abrirWhatsAppTexto(textoWhatsAppMerito(rk));
+      });
+    }
+    if ($('#btnMeritoCopiar')) {
+      $('#btnMeritoCopiar').addEventListener('click', () => {
+        const rk = acadState._meritoRanking || [];
+        if (!rk.length) return toast('No hay estudiantes calificados en el cuadro de mérito.', 'warn');
+        copiarTextoPortapapeles(textoWhatsAppMerito(rk));
+      });
     }
 
     // Filtros del listado de exámenes para Dirección

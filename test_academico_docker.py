@@ -217,31 +217,31 @@ async def main() -> None:
             asig_b1 = r.json()["id"]
             CREADOS["asignaciones"].append(asig_b1)
 
-            # 3b. Programa Neurokids (Exclusivo Primaria + Acta de Compromiso 15 min)
-            r = await c.post(
+            # 3b. Programa Neurokids (Exclusivo Primaria, SIN módulos + Acta de Compromiso 15 min)
+            r_nk_mod_s = await c.post(
                 "/api/modulos",
                 headers=h_dir,
                 json={"programa": "NEUROKIDS", "nombre": f"NK Bad {MARCA}", "nivel": "SECUNDARIA"},
             )
-            check("rechazar módulo NEUROKIDS en SECUNDARIA -> 422", r.status_code == 422, r.text[:120])
-
-            r = await c.post(
+            r_nk_mod_p = await c.post(
                 "/api/modulos",
                 headers=h_dir,
-                json={"programa": "NEUROKIDS", "nombre": f"Neurokids Inicial {MARCA}", "nivel": "PRIMARIA", "descripcion": "Estimulación"},
+                json={"programa": "NEUROKIDS", "nombre": f"Neurokids Inicial {MARCA}", "nivel": "PRIMARIA"},
             )
-            check("crear módulo NEUROKIDS en PRIMARIA", r.status_code == 201 and r.json()["programa"] == "NEUROKIDS", r.text[:140])
-            mod_nk_id = r.json()["id"]
-            CREADOS["modulos"].append(mod_nk_id)
+            check(
+                "rechazar creación de módulos en NEUROKIDS (no usa módulos) -> 422",
+                r_nk_mod_s.status_code == 422 and r_nk_mod_p.status_code == 422,
+                f"sec={r_nk_mod_s.status_code} pri={r_nk_mod_p.status_code}",
+            )
 
             r = await c.post(
                 "/api/asignaciones",
                 headers=h_dir,
-                json={"docente_id": doc_a_id, "modulo_id": mod_nk_id, "horario_id": hor_3, "capacidad_maxima": 15},
+                json={"programa": "NEUROKIDS", "docente_id": doc_a_id, "modulo_id": None, "horario_id": hor_3, "capacidad_maxima": 15},
             )
             check(
-                "asignar Docente A a bloque NEUROKIDS (Turno 3 con acta)",
-                r.status_code == 201 and r.json()["programa"] == "NEUROKIDS" and r.json()["requiere_acta_recojo"] is True,
+                "asignar Coach A a horario NEUROKIDS sin módulo (Turno 3 con acta)",
+                r.status_code == 201 and r.json()["programa"] == "NEUROKIDS" and r.json()["modulo_id"] is None and r.json()["requiere_acta_recojo"] is True,
                 r.text[:140],
             )
             asig_nk = r.json()["id"]
@@ -666,6 +666,42 @@ async def main() -> None:
                 and "Neurociencias" in r_imp_notas.text
                 and "19.0" in r_imp_notas.text,
                 f"edit={r_dir_edit.status_code} pdf={r_imp_notas.status_code}",
+            )
+
+            # Cuadro de Mérito y Diplomas de fin de ciclo (Solo Matemáticas)
+            r_mer_nk = await c.get("/api/academico/merito", headers=h_dir, params={"programa": "NEUROKIDS"})
+            r_mer_mat = await c.get("/api/academico/merito", headers=h_dir, params={"programa": "MATEMATICAS", "docente_id": doc_a_id})
+            rk_mat = r_mer_mat.json().get("ranking", []) if r_mer_mat.status_code == 200 else []
+            check(
+                "cuadro de mérito Matemáticas (orden por promedio) y bloqueo Neurokids -> 422",
+                r_mer_nk.status_code == 422
+                and r_mer_mat.status_code == 200
+                and len(rk_mat) >= 1
+                and rk_mat[0]["estudiante_id"] == est_vig["id"]
+                and rk_mat[0]["puesto"] == 1
+                and abs(rk_mat[0]["promedio"] - 19.0) < 0.01,
+                f"nk={r_mer_nk.status_code} mat={r_mer_mat.status_code} top={rk_mat[:1]}",
+            )
+            r_dip_ok = await c.get(
+                f"/api/academico/diploma/{est_vig['id']}",
+                headers=h_dir,
+                params={"ciclo": "Ciclo Verano 2026", "autoprint": "0"},
+            )
+            r_dip_nk = await c.get(f"/api/academico/diploma/{est_nk['id']}?autoprint=0", headers=h_dir)
+            r_dip_top = await c.get(
+                "/api/academico/merito/diplomas-top",
+                headers=h_dir,
+                params={"limite": 3, "docente_id": doc_a_id, "ciclo": "Ciclo Verano 2026", "autoprint": "0"},
+            )
+            check(
+                "generar Diploma de Honor A4 (individual y Top 3) y bloquear Neurokids -> 422",
+                r_dip_ok.status_code == 200
+                and "Diploma de Honor" in r_dip_ok.text
+                and "Ciclo Verano 2026" in r_dip_ok.text
+                and r_dip_nk.status_code == 422
+                and r_dip_top.status_code == 200
+                and "Diploma de Honor" in r_dip_top.text,
+                f"ind={r_dip_ok.status_code} nk={r_dip_nk.status_code} top={r_dip_top.status_code}",
             )
             r = await c.get("/api/academico/examenes", headers=h_doc_a)
             check("DOCENTE no accede al listado de Dirección -> 403", r.status_code == 403, str(r.status_code))
