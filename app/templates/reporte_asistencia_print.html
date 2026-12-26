@@ -188,7 +188,7 @@
           <img src="/static/img/logo.png" alt="Logo Neurociencias" onerror="this.style.display='none'" />
           <div>
             <h1>Neurociencias — Reporte de Asistencia</h1>
-            <p>Programa: Matemáticas · Turno: {{ horario_texto }} ({{ grupo_dia }})</p>
+            <p>Programa: Matemáticas · Turno: {{ horario_texto }}</p>
           </div>
         </div>
         <div class="meta">
@@ -222,7 +222,7 @@
             <th style="width: 34px">#</th>
             <th>Estudiante</th>
             <th>Grado</th>
-            <th>Turno / Días</th>
+            <th>Horario</th>
             <th>Estado</th>
             <th>Hora</th>
           </tr>
@@ -233,7 +233,7 @@
             <td>{{ loop.index }}</td>
             <td><strong>{{ a.nombre_completo }}</strong>{% if a.es_recuperacion %} <small>(Recuperación)</small>{% endif %}</td>
             <td>{{ a.grado }}</td>
-            <td>{{ a.dias_asistencia }} · {{ a.horario_texto }}</td>
+            <td>{{ a.horario_texto }}</td>
             <td><span class="badge">{{ a.estado_hoy or "SIN MARCAR" }}</span></td>
             <td>{{ a.hora_escaneo or "—" }}</td>
           </tr>

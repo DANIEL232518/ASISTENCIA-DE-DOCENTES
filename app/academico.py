@@ -325,6 +325,20 @@ async def _validar_cupo_asignacion(
     return asig
 
 
+def _dias_asistencia_est(est: Estudiante) -> str:
+    if (est.programa or PROGRAMA_MATEMATICAS) == PROGRAMA_MATEMATICAS:
+        return DIAS_LUN_SAB
+    return est.dias_asistencia or DIAS_LMV
+
+
+def _es_avance_doble_est(est: Estudiante) -> bool:
+    if est.es_avance_doble or est.horario_extra_id is not None:
+        return True
+    return (est.programa or PROGRAMA_MATEMATICAS) == PROGRAMA_NEUROKIDS and (
+        est.dias_asistencia == DIAS_LUN_SAB
+    )
+
+
 def _estudiante_out(est: Estudiante, fecha_ref: date | None = None) -> schemas.EstudianteOut:
     vigencia, dias_restantes, permite = evaluar_vigencia(est, fecha_ref)
     return schemas.EstudianteOut(
@@ -353,8 +367,8 @@ def _estudiante_out(est: Estudiante, fecha_ref: date | None = None) -> schemas.E
         qr_token=est.qr_token,
         qr_activo=bool(est.qr_activo),
         genera_acta_recojo=bool(est.genera_acta_recojo),
-        dias_asistencia=(est.dias_asistencia or DIAS_LMV),  # type: ignore[arg-type]
-        es_avance_doble=bool(est.es_avance_doble or est.dias_asistencia == DIAS_LUN_SAB or est.horario_extra_id is not None),
+        dias_asistencia=_dias_asistencia_est(est),  # type: ignore[arg-type]
+        es_avance_doble=_es_avance_doble_est(est),
         horario_extra_id=est.horario_extra_id,
         horario_extra_texto=est.horario_extra.rango_texto if est.horario_extra else "",
         dias_horario_extra=est.dias_horario_extra,  # type: ignore[arg-type]
@@ -385,8 +399,8 @@ def _estudiante_scanner_out(
         qr_token=est.qr_token,
         qr_activo=bool(est.qr_activo),
         genera_acta_recojo=bool(est.genera_acta_recojo),
-        dias_asistencia=(est.dias_asistencia or DIAS_LMV),  # type: ignore[arg-type]
-        es_avance_doble=bool(est.es_avance_doble or est.dias_asistencia == DIAS_LUN_SAB or est.horario_extra_id is not None),
+        dias_asistencia=_dias_asistencia_est(est),  # type: ignore[arg-type]
+        es_avance_doble=_es_avance_doble_est(est),
         horario_extra_id=est.horario_extra_id,
         horario_extra_texto=est.horario_extra.rango_texto if est.horario_extra else "",
         dias_horario_extra=est.dias_horario_extra,  # type: ignore[arg-type]
@@ -903,10 +917,11 @@ async def crear_estudiante(
         if hor_ex is None:
             raise HTTPException(status_code=404, detail="El horario adicional seleccionado no existe.")
 
+    dias_final = DIAS_LUN_SAB if programa == PROGRAMA_MATEMATICAS else datos.dias_asistencia
     es_avance_doble = bool(
         datos.es_avance_doble
-        or datos.dias_asistencia == DIAS_LUN_SAB
         or datos.horario_extra_id is not None
+        or (programa == PROGRAMA_NEUROKIDS and dias_final == DIAS_LUN_SAB)
     )
 
     matricula = datos.numero_matricula or await _generar_numero_matricula(db)
@@ -939,10 +954,14 @@ async def crear_estudiante(
         qr_token=token,
         qr_activo=qr_activo,
         genera_acta_recojo=genera_acta,
-        dias_asistencia=datos.dias_asistencia,
+        dias_asistencia=dias_final,
         es_avance_doble=es_avance_doble,
         horario_extra_id=datos.horario_extra_id,
-        dias_horario_extra=datos.dias_horario_extra if datos.horario_extra_id else None,
+        dias_horario_extra=(
+            (DIAS_LUN_SAB if programa == PROGRAMA_MATEMATICAS else datos.dias_horario_extra)
+            if datos.horario_extra_id
+            else None
+        ),
         created_at=ahora_lima(),
     )
     db.add(est)
@@ -1310,13 +1329,13 @@ async def editar_estudiante(
     for campo, valor in cambios.items():
         setattr(est, campo, valor)
     est.qr_activo = nuevo_qr_activo
+    if (est.programa or PROGRAMA_MATEMATICAS) == PROGRAMA_MATEMATICAS:
+        est.dias_asistencia = DIAS_LUN_SAB
     if est.horario_extra_id is None:
         est.dias_horario_extra = None
-    est.es_avance_doble = bool(
-        est.es_avance_doble
-        or est.dias_asistencia == DIAS_LUN_SAB
-        or est.horario_extra_id is not None
-    )
+    elif (est.programa or PROGRAMA_MATEMATICAS) == PROGRAMA_MATEMATICAS:
+        est.dias_horario_extra = DIAS_LUN_SAB
+    est.es_avance_doble = _es_avance_doble_est(est)
 
     await db.commit()
     await db.refresh(est)
@@ -1922,8 +1941,8 @@ async def portal_mis_alumnos(
                 horario_texto=e.horario_texto,
                 qr_token=e.qr_token,
                 qr_activo=bool(e.qr_activo),
-                dias_asistencia=(e.dias_asistencia or DIAS_LMV),  # type: ignore[arg-type]
-                es_avance_doble=bool(e.es_avance_doble or e.dias_asistencia == DIAS_LUN_SAB or e.horario_extra_id is not None),
+                dias_asistencia=_dias_asistencia_est(e),  # type: ignore[arg-type]
+                es_avance_doble=_es_avance_doble_est(e),
                 horario_extra_id=e.horario_extra_id,
                 horario_extra_texto=e.horario_extra.rango_texto if e.horario_extra else "",
                 dias_horario_extra=e.dias_horario_extra,  # type: ignore[arg-type]
@@ -2797,26 +2816,20 @@ async def llamar_lista_obtener(
         if not permite and e.id not in asist_map:
             continue
 
-        dias_p = (e.dias_asistencia or DIAS_LMV).upper()
-        dias_ex = (e.dias_horario_extra or dias_p).upper()
+        # Matemáticas es toda la semana (no interdiario): todos los alumnos del turno asisten Lun–Sáb
         en_principal = bool(
             horario_id is not None
             and e.asignacion
             and e.asignacion.horario_id == horario_id
-            and (dias_p == DIAS_LUN_SAB or dias_p == grupo_dia)
         )
         en_extra = bool(
             horario_id is not None
             and e.horario_extra_id == horario_id
-            and (dias_ex == DIAS_LUN_SAB or dias_ex == grupo_dia)
         )
         asig_hoy = asist_map.get(e.id)
 
-        meta_sem = 6 if dias_p == DIAS_LUN_SAB else 3
-        if e.horario_extra_id is not None:
-            meta_sem += 6 if dias_ex == DIAS_LUN_SAB else 3
-
-        es_doble = bool(e.es_avance_doble or dias_p == DIAS_LUN_SAB or e.horario_extra_id is not None)
+        meta_sem = 6 + (6 if e.horario_extra_id is not None else 0)
+        es_doble = _es_avance_doble_est(e)
         item = {
             "id": e.id,
             "numero_matricula": e.numero_matricula,
@@ -2828,7 +2841,7 @@ async def llamar_lista_obtener(
             "docente_nombre": e.docente_nombre,
             "modulo_nombre": e.modulo_nombre,
             "horario_texto": e.horario_texto,
-            "dias_asistencia": dias_p,
+            "dias_asistencia": DIAS_LUN_SAB,
             "es_avance_doble": es_doble,
             "horario_extra_id": e.horario_extra_id,
             "horario_extra_texto": e.horario_extra.rango_texto if e.horario_extra else "",

@@ -161,13 +161,22 @@
   const ETIQ_DIAS = { LMV: 'L-M-V', MJS: 'M-J-S', LUN_SAB: 'Lun–Sáb' };
 
   function badgeDiasHorarioHTML(e) {
-    const diasTxt = ETIQ_DIAS[e.dias_asistencia || 'LMV'] || 'L-M-V';
+    const esNeuro = String(e.programa || acadState.programaActivo || 'MATEMATICAS').toUpperCase() === 'NEUROKIDS';
     const horTxt = e.horario_texto || '';
-    const extraTxt = e.horario_extra_texto
-      ? ` + ${ETIQ_DIAS[e.dias_horario_extra || e.dias_asistencia || 'LMV'] || ''} · ${e.horario_extra_texto}`
-      : '';
     const dobleBadge = e.es_avance_doble
       ? '<span class="badge bg-indigo-100 text-indigo-800 dark:bg-indigo-900/50 dark:text-indigo-200">Avance Doble</span>'
+      : '';
+    if (!esNeuro) {
+      const extraMat = e.horario_extra_texto ? ` + ${e.horario_extra_texto}` : '';
+      return `<div class="mt-0.5 flex flex-wrap items-center gap-1">
+        ${horTxt ? `<span class="badge-neutral">${esc(horTxt)}</span>` : ''}
+        ${dobleBadge}
+        ${extraMat ? `<span class="text-[11px] font-semibold text-indigo-600 dark:text-indigo-300">${esc(extraMat)}</span>` : ''}
+      </div>`;
+    }
+    const diasTxt = ETIQ_DIAS[e.dias_asistencia || 'LMV'] || 'L-M-V';
+    const extraTxt = e.horario_extra_texto
+      ? ` + ${ETIQ_DIAS[e.dias_horario_extra || e.dias_asistencia || 'LMV'] || ''} · ${e.horario_extra_texto}`
       : '';
     return `<div class="mt-0.5 flex flex-wrap items-center gap-1">
       <span class="badge-neutral">${esc(diasTxt)}${horTxt ? ` · ${esc(horTxt)}` : ''}</span>
@@ -335,7 +344,11 @@
           </div>
           <div class="mt-3">
             <div class="mb-1 flex justify-between text-xs font-semibold text-slate-600 dark:text-slate-300">
-              <span>${a.matriculados_actuales} / ${a.capacidad_maxima} alumnos (LMV: ${a.ocupacion_lmv ?? a.matriculados_actuales} · MJS: ${a.ocupacion_mjs ?? a.matriculados_actuales})</span>
+              <span>${a.matriculados_actuales} / ${a.capacidad_maxima} alumnos${
+                a.programa === 'NEUROKIDS'
+                  ? ` (LMV: ${a.ocupacion_lmv ?? a.matriculados_actuales} · MJS: ${a.ocupacion_mjs ?? a.matriculados_actuales})`
+                  : ''
+              }</span>
               <span>${pct}%</span>
             </div>
             <div class="h-2.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
@@ -638,6 +651,11 @@
     const selNivel = $('#estNivel');
     if (!selNivel) return;
     const esNeuro = programa === 'NEUROKIDS';
+    if ($('#estInterdiarioWrap')) $('#estInterdiarioWrap').hidden = !esNeuro;
+    if (!esNeuro && $('#estDiasAsistencia')) $('#estDiasAsistencia').value = 'LUN_SAB';
+    if ($('#estDiasExtraWrap')) {
+      $('#estDiasExtraWrap').hidden = !esNeuro || !($('#estHorarioExtra')?.value);
+    }
     const optSec = selNivel.querySelector('option[value="SECUNDARIA"]');
     if (optSec) optSec.disabled = esNeuro;
     if (esNeuro) {
@@ -810,11 +828,13 @@
   }
 
   function sincronizarAvanceDobleForm() {
+    const esNeuro = ($('#estPrograma')?.value || acadState.programaActivo) === 'NEUROKIDS';
     const dias = $('#estDiasAsistencia')?.value || 'LMV';
     const extra = $('#estHorarioExtra')?.value || '';
-    if ($('#estDiasExtraWrap')) $('#estDiasExtraWrap').hidden = !extra;
+    if ($('#estInterdiarioWrap')) $('#estInterdiarioWrap').hidden = !esNeuro;
+    if ($('#estDiasExtraWrap')) $('#estDiasExtraWrap').hidden = !esNeuro || !extra;
     if ($('#estAvanceDoble')) {
-      if (dias === 'LUN_SAB' || !!extra) {
+      if ((esNeuro && dias === 'LUN_SAB') || !!extra) {
         $('#estAvanceDoble').checked = true;
       }
     }
@@ -1661,7 +1681,7 @@
     const fechaTxt = fechaCorta(data.fecha);
     const lineas = [
       '*NEUROCIENCIAS — REPORTE DE ASISTENCIA*',
-      `Programa: Matemáticas | Horario: ${horarioTexto} (${ETIQ_DIAS[data.grupo_dia] || data.grupo_dia})`,
+      `Programa: Matemáticas | Horario: ${horarioTexto}`,
       `Fecha: ${fechaTxt} | Docente: ${docenteNombre}`,
       `Resumen: ${pres} Presentes | ${tard} Tardanzas | ${falt} Faltas`,
       '',
@@ -1872,7 +1892,7 @@
     const data = await api(`/api/academico/llamar-lista?${params.toString()}`);
     cfg._lastData = data;
     cfg._lastParams = params;
-    if (diaEl) diaEl.textContent = `${data.dia_semana} (${ETIQ_DIAS[data.grupo_dia] || data.grupo_dia})`;
+    if (diaEl) diaEl.textContent = data.dia_semana;
 
     if (docEl) {
       const prevD = docEl.value;
@@ -1900,13 +1920,11 @@
 
     if (recupEl) {
       recupEl.innerHTML =
-        '<option value="">Selecciona un alumno de otro día/turno...</option>' +
+        '<option value="">Selecciona un alumno de otro turno...</option>' +
         (data.otros_alumnos || [])
           .map(
             (o) =>
-              `<option value="${o.id}">${esc(o.nombre_completo)} (${esc(o.grado)} · ${esc(
-                ETIQ_DIAS[o.dias_asistencia] || o.dias_asistencia
-              )} · ${esc(o.horario_texto)})</option>`
+              `<option value="${o.id}">${esc(o.nombre_completo)} (${esc(o.grado)} · ${esc(o.horario_texto)})</option>`
           )
           .join('');
     }
@@ -2422,10 +2440,22 @@
           fecha_finalizacion: $('#estFechaFin').value,
           asignacion_id: asigVal ? Number(asigVal) : null,
           genera_acta_recojo: $('#estGeneraActa') ? $('#estGeneraActa').checked : false,
-          dias_asistencia: $('#estDiasAsistencia') ? $('#estDiasAsistencia').value : 'LMV',
+          dias_asistencia:
+            programa === 'MATEMATICAS'
+              ? 'LUN_SAB'
+              : $('#estDiasAsistencia')
+              ? $('#estDiasAsistencia').value
+              : 'LMV',
           es_avance_doble: $('#estAvanceDoble') ? $('#estAvanceDoble').checked : false,
           horario_extra_id: horExtraVal ? Number(horExtraVal) : null,
-          dias_horario_extra: horExtraVal && $('#estDiasExtra') ? $('#estDiasExtra').value : null,
+          dias_horario_extra:
+            horExtraVal
+              ? programa === 'MATEMATICAS'
+                ? 'LUN_SAB'
+                : $('#estDiasExtra')
+                ? $('#estDiasExtra').value
+                : 'LMV'
+              : null,
         };
         try {
           if (id) {
