@@ -74,7 +74,7 @@
       if (esNeuro && $('#vacFiltroNivel')) $('#vacFiltroNivel').value = '';
     }
     if ($('#btnTabProgVacantes')) {
-      $('#btnTabProgVacantes').textContent = esNeuro ? 'Vacantes y Horarios' : 'Vacantes, Módulos y Horarios';
+      $('#btnTabProgVacantes').textContent = esNeuro ? 'Vacantes y Horarios' : 'Vacantes y Módulos';
     }
     if ($('#vacSubtitulo')) {
       $('#vacSubtitulo').textContent = esNeuro
@@ -95,6 +95,11 @@
     if (lblVacDoc) lblVacDoc.textContent = esNeuro ? 'Coach' : 'Docente';
     const lblEstDoc = $('label[for="estFiltroDocente"]');
     if (lblEstDoc) lblEstDoc.textContent = esNeuro ? 'Coach asignado' : 'Docente asignado';
+    const optTodosTxt = esNeuro ? 'Todos los coachs' : 'Todos los docentes';
+    ['#vacFiltroDocente', '#estFiltroDocente'].forEach((idSel) => {
+      const opt = $(`${idSel} option[value=""]`);
+      if (opt) opt.textContent = optTodosTxt;
+    });
 
     if ($('#btnTabProgExamenes')) $('#btnTabProgExamenes').hidden = esNeuro;
     if ($('#btnTabProgLlamarLista')) $('#btnTabProgLlamarLista').hidden = esNeuro;
@@ -118,13 +123,13 @@
     ].forEach(
       ([sel, nombre]) => {
         const boton = $(sel);
-        if (boton) boton.className = sub === nombre ? 'btn-primary text-xs' : 'btn-soft text-xs';
+        if (boton) boton.className = sub === nombre ? 'tab-item tab-item-active' : 'tab-item';
       }
     );
     $$('#programaSwitch [data-programa]').forEach((boton) => {
       boton.className = boton.dataset.programa === acadState.programaActivo
-        ? 'btn-primary !px-3 !py-1.5 text-xs'
-        : 'btn-soft !px-3 !py-1.5 text-xs';
+        ? 'seg-btn seg-btn-active'
+        : 'seg-btn';
     });
   }
 
@@ -256,11 +261,13 @@
         .map((d) => `<option value="${d.id}">${esc(d.nombre_completo)}</option>`)
         .join('');
 
+      const esNeuro = acadState.programaActivo === 'NEUROKIDS';
       ['#estFiltroDocente', '#repAcadDocente', '#vacFiltroDocente'].forEach((idSel) => {
         const el = $(idSel);
         if (!el) return;
         const val = el.value;
-        el.innerHTML = '<option value="">Todos los docentes</option>' + opciones;
+        const todosLbl = esNeuro && idSel !== '#repAcadDocente' ? 'Todos los coachs' : 'Todos los docentes';
+        el.innerHTML = `<option value="">${todosLbl}</option>` + opciones;
         if (val) el.value = val;
       });
       const asigDoc = $('#asigDocente');
@@ -765,14 +772,24 @@
         </td>
         <td class="td whitespace-nowrap">${badgeVigenciaHTML(e)}</td>
         <td class="td text-right whitespace-nowrap">
-          ${
-            e.genera_acta_recojo
-              ? `<button class="btn-soft !px-2 !py-1 text-xs" data-est-acta="${e.id}" title="Imprimir Acta de Compromiso A4">Acta A4</button>`
-              : ''
-          }
-          <button class="btn-soft !px-2 !py-1 text-xs" data-est-cred="${e.id}">QR PNG</button>
-          <button class="btn-soft !px-2 !py-1 text-xs" data-est-edit="${e.id}">Editar</button>
-          <button class="btn-soft !px-2 !py-1 text-xs !text-rose-600" data-est-del="${e.id}">Eliminar</button>
+          <div class="inline-flex items-center gap-1.5">
+            <button type="button" class="btn-soft !px-2.5 !py-1.5 text-xs" data-est-edit="${e.id}">Editar</button>
+            <details class="menu-dropdown">
+              <summary class="btn-soft !px-2.5 !py-1.5 text-xs cursor-pointer">
+                <span>Opciones</span>
+                <svg class="h-3.5 w-3.5 opacity-60" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M5.23 7.21a.75.75 0 0 1 1.06.02L10 11.17l3.71-3.94a.75.75 0 1 1 1.08 1.04l-4.25 4.5a.75.75 0 0 1-1.08 0l-4.25-4.5a.75.75 0 0 1 .02-1.06Z" clip-rule="evenodd" /></svg>
+              </summary>
+              <div class="menu-dropdown-panel">
+                <button type="button" class="menu-item" data-est-cred="${e.id}">Ver credencial QR</button>
+                ${
+                  e.genera_acta_recojo
+                    ? `<button type="button" class="menu-item" data-est-acta="${e.id}">Imprimir Acta A4</button>`
+                    : ''
+                }
+                <button type="button" class="menu-item-danger" data-est-del="${e.id}">Eliminar estudiante</button>
+              </div>
+            </details>
+          </div>
         </td>
       </tr>`
       )

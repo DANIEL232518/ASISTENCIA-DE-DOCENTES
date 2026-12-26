@@ -389,6 +389,70 @@ function aplicarPermisos() {
   });
 }
 
+const NAV_GRUPOS = {
+  asistencia: ['escanear', 'historial', 'programar'],
+  gestion: ['docentes', 'pagos', 'usuarios'],
+};
+
+function cerrarTodosMenus(excepto = null) {
+  $$('details.menu-dropdown[open]').forEach((d) => {
+    if (d !== excepto) d.removeAttribute('open');
+  });
+}
+
+function posicionarMenuDesplegable(detailsEl) {
+  const summary = detailsEl.querySelector('summary');
+  const panel = detailsEl.querySelector('.menu-dropdown-panel');
+  if (!summary || !panel) return;
+  panel.style.position = 'fixed';
+  panel.style.left = '0px';
+  panel.style.top = '0px';
+  const origin = panel.getBoundingClientRect();
+  const rect = summary.getBoundingClientRect();
+  const pw = panel.offsetWidth || 200;
+  const ph = panel.offsetHeight || 120;
+  let left = rect.right - pw;
+  if (left < 8) left = Math.max(8, rect.left);
+  if (left + pw > window.innerWidth - 8) left = Math.max(8, window.innerWidth - pw - 8);
+  let top = rect.bottom + 6;
+  if (top + ph > window.innerHeight - 10 && rect.top - ph - 6 > 8) {
+    top = rect.top - ph - 6;
+  }
+  panel.style.left = `${Math.round(left - origin.left)}px`;
+  panel.style.top = `${Math.round(top - origin.top)}px`;
+}
+
+function inicializarMenusDesplegables() {
+  document.addEventListener(
+    'toggle',
+    (ev) => {
+      const target = ev.target;
+      if (!target || !target.matches || !target.matches('details.menu-dropdown')) return;
+      if (target.open) {
+        cerrarTodosMenus(target);
+        requestAnimationFrame(() => posicionarMenuDesplegable(target));
+      }
+    },
+    true
+  );
+  document.addEventListener('click', (ev) => {
+    const item = ev.target.closest('details.menu-dropdown .menu-item, details.menu-dropdown .menu-item-danger');
+    if (item) {
+      const parent = item.closest('details.menu-dropdown');
+      if (parent) parent.removeAttribute('open');
+      return;
+    }
+    if (!ev.target.closest('details.menu-dropdown')) {
+      cerrarTodosMenus();
+    }
+  });
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') cerrarTodosMenus();
+  });
+  window.addEventListener('scroll', () => cerrarTodosMenus(), true);
+  window.addEventListener('resize', () => cerrarTodosMenus());
+}
+
 function enlazarNavegacion() {
   $$('[data-nav]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -397,11 +461,23 @@ function enlazarNavegacion() {
       else location.hash = `#/${destino}`;
     });
   });
+  $$('[data-nav-group]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const grupo = btn.dataset.navGroup;
+      const vistas = NAV_GRUPOS[grupo] || [];
+      const destino = vistas.includes(state.vista) ? state.vista : vistas[0];
+      if (!destino) return;
+      if (location.hash === `#/${destino}`) enrutar();
+      else location.hash = `#/${destino}`;
+    });
+  });
+  inicializarMenusDesplegables();
   window.addEventListener('hashchange', enrutar);
   $('#btnSalir').addEventListener('click', () => cerrarSesion());
 }
 
 function mostrarVista(vista) {
+  cerrarTodosMenus();
   const secObjetivo = ES_VISTA_PROGRAMA(vista) ? 'programa' : vista;
   const vistos = new Set();
   VISTAS.forEach((v) => {
@@ -416,8 +492,29 @@ function mostrarVista(vista) {
   });
   const navActivo = vista;
   $$('[data-nav]').forEach((btn) => {
-    btn.classList.toggle('nav-pill-active', btn.dataset.nav === navActivo);
+    const activo = btn.dataset.nav === navActivo;
+    if (btn.classList.contains('nav-pill')) {
+      btn.classList.toggle('nav-pill-active', activo);
+    } else if (btn.classList.contains('subnav-link')) {
+      btn.classList.toggle('subnav-link-active', activo);
+    }
   });
+  $$('[data-nav-group]').forEach((btn) => {
+    const vistas = NAV_GRUPOS[btn.dataset.navGroup] || [];
+    btn.classList.toggle('nav-pill-active', vistas.includes(navActivo));
+  });
+  const subAsist = $('#subnavAsistencia');
+  if (subAsist) {
+    const mostrar = !esDocente() && NAV_GRUPOS.asistencia.includes(navActivo);
+    if (mostrar) subAsist.removeAttribute('hidden');
+    else subAsist.setAttribute('hidden', 'hidden');
+  }
+  const subGest = $('#subnavGestion');
+  if (subGest) {
+    const mostrar = esDirectora() && NAV_GRUPOS.gestion.includes(navActivo);
+    if (mostrar) subGest.removeAttribute('hidden');
+    else subGest.setAttribute('hidden', 'hidden');
+  }
   state.vista = vista;
   window.scrollTo({ top: 0, behavior: 'smooth' });
 }
@@ -480,7 +577,7 @@ async function cargarDashboard() {
   state.eventoActivo = d.evento_activo;
   state.eventosHoy = d.eventos_hoy || [];
 
-  $('#dashSaludo').textContent = `Hola, ${(d.usuario.nombre || '').split(' ')[0] || 'bienvenido'} 👋`;
+  $('#dashSaludo').textContent = `Hola, ${(d.usuario.nombre || '').split(' ')[0] || 'bienvenido'}`;
   $('#dashFecha').textContent = fechaLarga(d.fecha);
   $('#statDocentes').textContent = d.total_docentes_activos;
   $('#statAsistencias').textContent = d.asistencias_hoy;
@@ -1936,17 +2033,25 @@ async function cargarDocentes() {
         </div>
         <span class="${d.activo ? 'badge-puntual' : 'badge-neutral'}">${d.activo ? 'Activo' : 'Inactivo'}</span>
       </div>
-      <div class="mt-3 flex flex-wrap gap-2">
+      <div class="mt-3 flex flex-wrap items-center gap-2">
         <button class="btn-soft !px-3 !py-1.5 text-xs" data-credencial="${d.id}" data-nombre="${esc(d.nombre_completo)}">Credencial</button>
         ${
           esDirectora()
             ? `<button class="btn-soft !px-3 !py-1.5 text-xs" data-editar-docente="${d.id}">Editar</button>
-               ${
-                 d.activo
-                   ? `<button class="btn-soft !px-3 !py-1.5 text-xs !text-rose-600" data-baja-docente="${d.id}">Desactivar</button>`
-                   : `<button class="btn-soft !px-3 !py-1.5 text-xs !text-emerald-600" data-alta-docente="${d.id}">Reactivar</button>`
-               }
-               <button class=\"btn-soft !px-3 !py-1.5 text-xs !text-rose-700\" data-eliminar-docente=\"${d.id}\" data-nombre=\"${esc(d.nombre_completo)}\">Eliminar</button>`
+               <details class="menu-dropdown ml-auto">
+                 <summary class="btn-soft !px-2.5 !py-1.5 text-xs cursor-pointer">
+                   <span>Más</span>
+                   <svg class="h-3.5 w-3.5 opacity-60" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M5.23 7.21a.75.75 0 0 1 1.06.02L10 11.17l3.71-3.94a.75.75 0 1 1 1.08 1.04l-4.25 4.5a.75.75 0 0 1-1.08 0l-4.25-4.5a.75.75 0 0 1 .02-1.06Z" clip-rule="evenodd" /></svg>
+                 </summary>
+                 <div class="menu-dropdown-panel">
+                   ${
+                     d.activo
+                       ? `<button type="button" class="menu-item" data-baja-docente="${d.id}">Desactivar docente</button>`
+                       : `<button type="button" class="menu-item !text-emerald-700 dark:!text-emerald-400" data-alta-docente="${d.id}">Reactivar docente</button>`
+                   }
+                   <button type="button" class="menu-item-danger" data-eliminar-docente="${d.id}" data-nombre="${esc(d.nombre_completo)}">Eliminar permanentemente</button>
+                 </div>
+               </details>`
             : ''
         }
       </div>
@@ -2039,8 +2144,8 @@ function cambiarTabDocentes(tab) {
   const cred = state.docentesTab === 'credenciales';
   $('#panelDocFichas').hidden = cred;
   $('#panelDocCredenciales').hidden = !cred;
-  $('#btnTabDocFichas').className = cred ? 'btn-soft !py-2 text-xs' : 'btn-primary !py-2 text-xs';
-  $('#btnTabDocCredenciales').className = cred ? 'btn-primary !py-2 text-xs' : 'btn-soft !py-2 text-xs';
+  $('#btnTabDocFichas').className = cred ? 'tab-item' : 'tab-item tab-item-active';
+  $('#btnTabDocCredenciales').className = cred ? 'tab-item tab-item-active' : 'tab-item';
   if (cred) cargarCredenciales();
 }
 
