@@ -918,8 +918,24 @@ async def main() -> None:
             )
 
             # 12. Matrícula en NEUROKIDS solo con horario_id (sin exigir Coach ni AsignacionDocente)
+            r_hor_nk = await c.post(
+                "/api/horarios",
+                headers=h_dir,
+                json={
+                    "nombre": f"Turno NK {MARCA}",
+                    "programa": "NEUROKIDS",
+                    "hora_inicio": "09:00:00",
+                    "hora_fin": "10:30:00",
+                    "capacidad_maxima": 15,
+                    "requiere_acta_recojo": False,
+                },
+            )
+            check("crear horario exclusivo de NEUROKIDS -> 201", r_hor_nk.status_code == 201 and r_hor_nk.json()["programa"] == "NEUROKIDS", r_hor_nk.text[:120])
+            hor_nk_id = r_hor_nk.json()["id"]
+            CREADOS["horarios"].append(hor_nk_id)
+
             r_vac_nk_antes = await c.get("/api/horarios/vacantes-neurokids", headers=h_dir)
-            vac_h1_antes = next((h for h in r_vac_nk_antes.json() if h["horario_id"] == hor_1), None) if r_vac_nk_antes.status_code == 200 else None
+            vac_h1_antes = next((h for h in r_vac_nk_antes.json() if h["horario_id"] == hor_nk_id), None) if r_vac_nk_antes.status_code == 200 else None
             r_est_nk_hor = await c.post(
                 "/api/estudiantes",
                 headers=h_dir,
@@ -933,7 +949,7 @@ async def main() -> None:
                     "apoderado_telefono": "988111222",
                     "fecha_comienzo": hoy.isoformat(),
                     "fecha_finalizacion": (hoy + timedelta(days=30)).isoformat(),
-                    "horario_id": hor_1,
+                    "horario_id": hor_nk_id,
                     "asignacion_id": None,
                     "docente_id": None,
                     "dias_asistencia": "LMV",
@@ -942,7 +958,7 @@ async def main() -> None:
             check(
                 "matricular en NEUROKIDS solo con horario_id (sin asignacion ni coach) -> 201",
                 r_est_nk_hor.status_code == 201
-                and r_est_nk_hor.json()["horario_id"] == hor_1
+                and r_est_nk_hor.json()["horario_id"] == hor_nk_id
                 and r_est_nk_hor.json()["asignacion_id"] is None
                 and r_est_nk_hor.json()["docente_id"] is None,
                 r_est_nk_hor.text[:140],
@@ -951,7 +967,7 @@ async def main() -> None:
                 est_nk_hor_id = r_est_nk_hor.json()["id"]
                 CREADOS["estudiantes"].append(est_nk_hor_id)
                 r_vac_nk_desp = await c.get("/api/horarios/vacantes-neurokids", headers=h_dir)
-                vac_h1_desp = next((h for h in r_vac_nk_desp.json() if h["horario_id"] == hor_1), None) if r_vac_nk_desp.status_code == 200 else None
+                vac_h1_desp = next((h for h in r_vac_nk_desp.json() if h["horario_id"] == hor_nk_id), None) if r_vac_nk_desp.status_code == 200 else None
                 check(
                     "vacantes Neurokids por horario descuentan cupo L-M-V en vivo",
                     vac_h1_antes is not None

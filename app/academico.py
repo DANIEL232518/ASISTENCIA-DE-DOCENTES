@@ -585,11 +585,14 @@ async def _generar_qr_unico_estudiante(db: AsyncSession) -> str:
 # ===========================================================================
 @router.get("/api/horarios", response_model=list[schemas.HorarioOut])
 async def listar_horarios(
+    programa: Optional[str] = Query(None),
     solo_activos: bool = Query(False),
     db: AsyncSession = Depends(get_db),
     _u: Usuario = Depends(requiere_direccion_o_admin),
 ) -> list[schemas.HorarioOut]:
     stmt = select(Horario).order_by(Horario.hora_inicio.asc(), Horario.id.asc())
+    if programa:
+        stmt = stmt.where(Horario.programa == programa.strip().upper())
     if solo_activos:
         stmt = stmt.where(Horario.activo.is_(True))
     filas = (await db.scalars(stmt)).all()
@@ -597,6 +600,7 @@ async def listar_horarios(
         schemas.HorarioOut(
             id=h.id,
             nombre=h.nombre,
+            programa=(h.programa or PROGRAMA_MATEMATICAS),  # type: ignore[arg-type]
             hora_inicio=h.hora_inicio,
             hora_fin=h.hora_fin,
             requiere_acta_recojo=bool(h.requiere_acta_recojo),
@@ -614,9 +618,13 @@ async def vacantes_horarios_neurokids(
     db: AsyncSession = Depends(get_db),
     _u: Usuario = Depends(requiere_direccion_o_admin),
 ) -> list[schemas.VacanteHorarioNeurokidsOut]:
-    """Vacantes en vivo de Neurokids calculadas directamente por Horario + Días (sin exigir Coach)."""
+    """Vacantes en vivo de Neurokids calculadas directamente por Horario de Neurokids + Días."""
     await sincronizar_vigencia_estudiantes(db)
-    stmt = select(Horario).order_by(Horario.hora_inicio.asc(), Horario.id.asc())
+    stmt = (
+        select(Horario)
+        .where(Horario.programa == PROGRAMA_NEUROKIDS)
+        .order_by(Horario.hora_inicio.asc(), Horario.id.asc())
+    )
     if solo_activos:
         stmt = stmt.where(Horario.activo.is_(True))
     horarios = list((await db.scalars(stmt)).all())
@@ -660,6 +668,7 @@ async def crear_horario(
 ) -> schemas.HorarioOut:
     h = Horario(
         nombre=datos.nombre.strip(),
+        programa=datos.programa,
         hora_inicio=datos.hora_inicio,
         hora_fin=datos.hora_fin,
         requiere_acta_recojo=datos.requiere_acta_recojo,
@@ -673,6 +682,7 @@ async def crear_horario(
     return schemas.HorarioOut(
         id=h.id,
         nombre=h.nombre,
+        programa=(h.programa or PROGRAMA_MATEMATICAS),  # type: ignore[arg-type]
         hora_inicio=h.hora_inicio,
         hora_fin=h.hora_fin,
         requiere_acta_recojo=bool(h.requiere_acta_recojo),
@@ -704,6 +714,7 @@ async def editar_horario(
     return schemas.HorarioOut(
         id=h.id,
         nombre=h.nombre,
+        programa=(h.programa or PROGRAMA_MATEMATICAS),  # type: ignore[arg-type]
         hora_inicio=h.hora_inicio,
         hora_fin=h.hora_fin,
         requiere_acta_recojo=bool(h.requiere_acta_recojo),
@@ -3166,7 +3177,9 @@ async def llamar_lista_obtener(
 
     horarios = (
         await db.scalars(
-            select(Horario).where(Horario.activo.is_(True)).order_by(Horario.hora_inicio.asc())
+            select(Horario)
+            .where(Horario.activo.is_(True), Horario.programa == PROGRAMA_MATEMATICAS)
+            .order_by(Horario.hora_inicio.asc())
         )
     ).all()
     if horario_id is None and horarios:

@@ -413,6 +413,7 @@ class PagoOut(BaseModel):
 # ---------------------------------------------------------------------------
 class HorarioCreate(BaseModel):
     nombre: str = Field(min_length=2, max_length=80)
+    programa: Programa = "MATEMATICAS"
     hora_inicio: time
     hora_fin: time
     requiere_acta_recojo: bool = False
@@ -428,6 +429,7 @@ class HorarioCreate(BaseModel):
 
 class HorarioUpdate(BaseModel):
     nombre: Optional[str] = Field(default=None, min_length=2, max_length=80)
+    programa: Optional[Programa] = None
     hora_inicio: Optional[time] = None
     hora_fin: Optional[time] = None
     requiere_acta_recojo: Optional[bool] = None
@@ -438,6 +440,7 @@ class HorarioUpdate(BaseModel):
 class HorarioOut(ORMModel):
     id: int
     nombre: str
+    programa: Programa = "MATEMATICAS"
     hora_inicio: time
     hora_fin: time
     requiere_acta_recojo: bool = False

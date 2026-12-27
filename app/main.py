@@ -327,6 +327,9 @@ async def arrancar() -> None:
             "CREATE INDEX IF NOT EXISTS ix_docentes_programa ON docentes (programa_docente)",
             "ALTER TABLE horarios "
             "ADD COLUMN IF NOT EXISTS capacidad_maxima INTEGER NOT NULL DEFAULT 20",
+            "ALTER TABLE horarios "
+            "ADD COLUMN IF NOT EXISTS programa VARCHAR(20) NOT NULL DEFAULT 'MATEMATICAS'",
+            "CREATE INDEX IF NOT EXISTS ix_horarios_programa ON horarios (programa)",
             "ALTER TABLE estudiantes "
             "ADD COLUMN IF NOT EXISTS horario_id INTEGER "
             "REFERENCES horarios(id) ON DELETE SET NULL",

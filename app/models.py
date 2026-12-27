@@ -323,6 +323,9 @@ class Horario(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     nombre: Mapped[str] = mapped_column(String(80), nullable=False)
+    programa: Mapped[str] = mapped_column(
+        String(20), nullable=False, default=PROGRAMA_MATEMATICAS, index=True
+    )
     hora_inicio: Mapped[time] = mapped_column(Time, nullable=False)
     hora_fin: Mapped[time] = mapped_column(Time, nullable=False)
     requiere_acta_recojo: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)

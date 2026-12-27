@@ -310,7 +310,7 @@
     if (esNeuro) {
       const [vacHorarios, horarios] = await Promise.all([
         api('/api/horarios/vacantes-neurokids?solo_activos=false'),
-        api('/api/horarios'),
+        api('/api/horarios?programa=NEUROKIDS'),
       ]);
       acadState.vacantesNeurokids = vacHorarios;
       acadState.horarios = horarios;
@@ -331,7 +331,7 @@
     const [asignaciones, modulos, horarios] = await Promise.all([
       api(`/api/asignaciones?${params.toString()}`),
       api('/api/modulos?programa=MATEMATICAS'),
-      api('/api/horarios'),
+      api('/api/horarios?programa=MATEMATICAS'),
     ]);
     acadState.asignaciones = asignaciones;
     acadState.modulos = modulos;
@@ -997,17 +997,17 @@
     });
   }
 
-  async function llenarHorariosExtraSelect(horarioExtraActual = null) {
-    if (!acadState.horarios.length) {
-      try {
-        acadState.horarios = await api('/api/horarios');
-      } catch (_) {}
-    }
+  async function llenarHorariosExtraSelect(horarioExtraActual = null, programa = null) {
+    const prog = programa || ($('#estPrograma') ? $('#estPrograma').value : acadState.programaActivo) || 'MATEMATICAS';
+    let lista = [];
+    try {
+      lista = await api(`/api/horarios?programa=${encodeURIComponent(prog)}`);
+    } catch (_) {}
     const sel = $('#estHorarioExtra');
     if (!sel) return;
     sel.innerHTML =
       '<option value="">Sin segundo turno</option>' +
-      acadState.horarios
+      lista
         .filter((h) => h.activo)
         .map((h) => `<option value="${h.id}">${esc(h.nombre)} · ${esc(h.rango_texto)}</option>`)
         .join('');
@@ -1095,7 +1095,7 @@
       programa === 'NEUROKIDS'
         ? llenarSelectHorariosNeurokids(horId, '#estHorarioNeuro')
         : llenarSelectAsignacionesMatricula(nivel, asigId, programa),
-      llenarHorariosExtraSelect(horarioExtraId),
+      llenarHorariosExtraSelect(horarioExtraId, programa),
     ]);
     if ($('#estDiasAsistencia')) $('#estDiasAsistencia').value = diasAsist;
     if ($('#estDiasExtra')) $('#estDiasExtra').value = diasExtra;
@@ -2855,6 +2855,7 @@
         const id = $('#horId').value;
         const payload = {
           nombre: $('#horNombre').value.trim(),
+          programa: acadState.programaActivo || 'MATEMATICAS',
           hora_inicio: `${valorHora('#horInicio')}:00`,
           hora_fin: `${valorHora('#horFin')}:00`,
           capacidad_maxima: Number($('#horCapacidad') ? $('#horCapacidad').value : 20) || 20,
