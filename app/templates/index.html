@@ -693,8 +693,13 @@
       <div class="h-2.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
         <div id="docBarra" class="h-full w-0 rounded-full bg-emerald-500 transition-all duration-500"></div>
       </div>
-      <div class="mt-3 flex gap-2">
-        <input id="docBuscar" class="input" placeholder="Buscar por nombre, especialidad o token…" />
+      <div class="mt-3 flex flex-wrap gap-2">
+        <input id="docBuscar" class="input flex-1 min-w-[200px]" placeholder="Buscar por nombre, especialidad o token…" />
+        <select id="docFiltroPrograma" class="input !w-auto text-xs">
+          <option value="">Todos los programas</option>
+          <option value="MATEMATICAS">Matemáticas (con Portal)</option>
+          <option value="NEUROKIDS">Neurokids (Solo QR)</option>
+        </select>
         <label class="btn-soft shrink-0 cursor-pointer">
           <input id="docInactivos" type="checkbox" class="h-4 w-4 rounded border-slate-300 text-emerald-600" />
           <span class="text-xs">Ver inactivos</span>
@@ -710,7 +715,14 @@
     <div id="panelDocCredenciales" hidden>
       <div class="card overflow-hidden">
         <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-3 dark:border-slate-800">
-          <input id="credBuscar" type="search" placeholder="Buscar por nombre o código…" class="input !w-64" />
+          <div class="flex flex-wrap items-center gap-2">
+            <input id="credBuscar" type="search" placeholder="Buscar por nombre o código…" class="input !w-60" />
+            <select id="credFiltroPrograma" class="input !w-auto text-xs">
+              <option value="">Todos</option>
+              <option value="MATEMATICAS">Matemáticas</option>
+              <option value="NEUROKIDS">Neurokids · Solo QR</option>
+            </select>
+          </div>
           <a id="btnDescargarZip" href="/api/credenciales/zip" download class="btn-primary">
             <svg viewBox="0 0 24 24" class="h-5 w-5 fill-current" aria-hidden="true">
               <path d="M12 3a1 1 0 0 1 1 1v9.586l3.293-3.293a1 1 0 1 1 1.414 1.414l-5 5a1 1 0 0 1-1.414 0l-5-5a1 1 0 1 1 1.414-1.414L11 13.586V4a1 1 0 0 1 1-1ZM5 19a1 1 0 0 1 1-1h12a1 1 0 1 1 0 2H6a1 1 0 0 1-1-1Z" />
@@ -791,10 +803,59 @@
 
     <div class="tabs-bar" role="tablist" aria-label="Secciones del programa">
       <button id="btnTabProgEstudiantes" type="button" class="tab-item tab-item-active">Matrículas</button>
+      <button id="btnTabProgPreevaluacion" type="button" class="tab-item">
+        Pre-evaluación
+        <span id="badgePreEvalCount" class="ml-1 inline-flex min-w-[20px] items-center justify-center rounded-full bg-amber-100 px-1.5 py-0.5 text-[11px] font-bold text-amber-800 dark:bg-amber-900/60 dark:text-amber-200" hidden>0</span>
+      </button>
       <button id="btnTabProgVacantes" type="button" class="tab-item">Vacantes y Módulos</button>
       <button id="btnTabProgLlamarLista" type="button" class="tab-item">Llamar Lista</button>
       <button id="btnTabProgExamenes" type="button" class="tab-item">Exámenes</button>
       <button id="btnTabProgMerito" type="button" class="tab-item">Mérito y Diplomas</button>
+    </div>
+
+    <!-- Subvista Pre-evaluación (Lista de Espera antes de asignar Módulo y Horario) -->
+    <div id="panelProgPreevaluacion" hidden>
+      <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <p class="text-xs font-medium text-slate-500 dark:text-slate-400">
+          Lista de espera para evaluar capacidades antes de asignar módulo, horario y activar credencial QR. No ocupan vacante hasta matricularse.
+        </p>
+        <button id="btnNuevoPreevaluacion" type="button" class="btn-primary !py-2 !px-3.5 text-xs">
+          Nuevo en Pre-evaluación
+        </button>
+      </div>
+
+      <div class="card mb-4 p-4">
+        <div class="grid gap-3 sm:grid-cols-2">
+          <div>
+            <label class="label" for="preEvalBuscar">Buscar en lista de espera</label>
+            <input id="preEvalBuscar" class="input" placeholder="Nombre, grado, apoderado o teléfono..." />
+          </div>
+          <div class="flex items-end justify-end">
+            <p id="preEvalResumen" class="text-xs font-semibold text-slate-500 dark:text-slate-400">0 en lista de espera</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="card overflow-hidden">
+        <div class="overflow-x-auto">
+          <table class="min-w-full table-zebra">
+            <thead class="border-b border-slate-200 bg-slate-50 dark:border-slate-800 dark:bg-slate-900">
+              <tr>
+                <th class="th">Ingreso</th>
+                <th class="th">Estudiante</th>
+                <th class="th">Nivel / Grado</th>
+                <th class="th">Responsables / Teléfonos</th>
+                <th class="th">Evaluación y recomendación</th>
+                <th class="th text-right">Acciones</th>
+              </tr>
+            </thead>
+            <tbody id="listaPreevaluacion"></tbody>
+          </table>
+        </div>
+        <p id="preEvalVacio" class="py-10 text-center text-sm text-slate-400">
+          No hay estudiantes pendientes en Pre-evaluación para este programa.
+        </p>
+      </div>
     </div>
 
     <!-- Subvista Llamar Lista Compartido (Dirección / Secretaría) -->
@@ -886,10 +947,34 @@
             </details>
           </div>
         </div>
-        <div class="grid gap-3 sm:grid-cols-5">
+        <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <div class="sm:col-span-2">
             <label class="label" for="meritoCiclo">Nombre del ciclo en el diploma</label>
             <input id="meritoCiclo" class="input" value="Ciclo Académico 2026" maxlength="120" placeholder="Ej. Ciclo Verano 2026" />
+          </div>
+          <div class="sm:col-span-2">
+            <label class="label" for="meritoClase">Clase exacta (Docente · Módulo · Horario)</label>
+            <select id="meritoClase" class="input">
+              <option value="">Todas las clases (agrupadas)</option>
+            </select>
+          </div>
+          <div>
+            <label class="label" for="meritoDocente">Docente</label>
+            <select id="meritoDocente" class="input">
+              <option value="">Todos los docentes</option>
+            </select>
+          </div>
+          <div>
+            <label class="label" for="meritoModulo">Módulo</label>
+            <select id="meritoModulo" class="input">
+              <option value="">Todos los módulos</option>
+            </select>
+          </div>
+          <div>
+            <label class="label" for="meritoHorario">Horario</label>
+            <select id="meritoHorario" class="input">
+              <option value="">Todos los horarios</option>
+            </select>
           </div>
           <div>
             <label class="label" for="meritoNivel">Nivel</label>
@@ -910,33 +995,19 @@
         </div>
       </div>
 
-      <div id="meritoPodio" class="mb-4 grid gap-3 sm:grid-cols-3"></div>
-
-      <div class="card overflow-hidden">
-        <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-3 dark:border-slate-800">
-          <p class="card-title">Ranking general por orden de mérito</p>
-          <p id="meritoResumen" class="text-xs text-slate-500 dark:text-slate-400">0 evaluado(s)</p>
-        </div>
-        <div class="overflow-x-auto">
-          <table class="min-w-full table-zebra">
-            <thead class="border-b border-slate-200 bg-slate-50 dark:border-slate-800 dark:bg-slate-900">
-              <tr>
-                <th class="th">Puesto</th>
-                <th class="th">Estudiante</th>
-                <th class="th">Nivel / Grado</th>
-                <th class="th">Docente / Módulo</th>
-                <th class="th text-center">Exámenes</th>
-                <th class="th text-right">Promedio</th>
-                <th class="th text-right">Diploma</th>
-              </tr>
-            </thead>
-            <tbody id="meritoTablaBody"></tbody>
-          </table>
-        </div>
-        <p id="meritoVacio" class="py-10 text-center text-sm text-slate-400" hidden>
-          Aún no hay calificaciones registradas en Matemáticas para generar el cuadro de mérito.
+      <div class="mb-3 flex items-center justify-between gap-2">
+        <p class="text-xs font-semibold text-slate-500 dark:text-slate-400">
+          Cada clase genera su propio ranking independiente (1er, 2do y 3er puesto) con el nombre del docente en el diploma.
         </p>
+        <p id="meritoResumen" class="text-xs font-semibold text-slate-500 dark:text-slate-400">0 evaluado(s)</p>
       </div>
+
+      <div id="meritoClasesCont" class="space-y-4"></div>
+      <div id="meritoPodio" hidden></div>
+      <div hidden><table><tbody id="meritoTablaBody"></tbody></table></div>
+      <p id="meritoVacio" class="card py-10 text-center text-sm text-slate-400" hidden>
+        Aún no hay calificaciones registradas en Matemáticas para generar el cuadro de mérito.
+      </p>
     </div>
 
     <!-- Subvista Vacantes, Módulos y Horarios -->
@@ -970,7 +1041,7 @@
               <option value="SECUNDARIA">Secundaria</option>
             </select>
           </div>
-          <div>
+          <div id="vacFiltroDocenteWrap">
             <label class="label" for="vacFiltroDocente">Docente</label>
             <select id="vacFiltroDocente" class="input">
               <option value="">Todos los docentes</option>
@@ -1456,6 +1527,7 @@
         </p>
       </div>
       <div class="flex flex-wrap gap-2">
+        <button id="btnPortalPdfConsolidado" type="button" class="btn-soft text-xs">PDF Consolidado de Notas</button>
         <button id="btnPortalExportarNotas" type="button" class="btn-dark text-xs">Exportar notas (.xlsx)</button>
         <button id="btnNuevoExamen" type="button" class="btn-primary text-xs">Nuevo examen</button>
       </div>
@@ -1505,6 +1577,13 @@
         </div>
       </div>
       <div>
+        <label class="label" for="docPrograma">Tipo de registro / Programa</label>
+        <select id="docPrograma" class="input font-semibold">
+          <option value="MATEMATICAS">Docente de Matemáticas (con Portal Docente)</option>
+          <option value="NEUROKIDS">Coach de Neurokids (solo QR, sin panel)</option>
+        </select>
+      </div>
+      <div>
         <label class="label" for="docEspecialidad">Especialidad</label>
         <input id="docEspecialidad" class="input" maxlength="140" placeholder="Ej. Matemática y Física" />
       </div>
@@ -1513,7 +1592,7 @@
         <input id="docTarifa" type="number" class="input" min="0" max="100000" step="0.01" value="0" placeholder="Ej. 12.00" />
         <p class="mt-1 text-xs text-slate-400">Se usa para calcular el descuento por tardanza en el apartado Pagos.</p>
       </div>
-      <div class="rounded-xl border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950/60">
+      <div id="docPortalWrap" class="rounded-xl border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950/60">
         <p class="mb-2 text-xs font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">Acceso al Portal Docente (opcional)</p>
         <div class="grid gap-3 sm:grid-cols-2">
           <div>
@@ -1526,6 +1605,9 @@
           </div>
         </div>
         <p class="mt-1 text-[11px] text-slate-400">Al editar, deja la contraseña vacía si no deseas cambiarla.</p>
+      </div>
+      <div id="docNeurokidsAviso" class="rounded-xl border border-sky-200 bg-sky-50 px-3 py-2.5 text-xs font-medium text-sky-900 dark:border-sky-900 dark:bg-sky-950/60 dark:text-sky-200" hidden>
+        Solo generará credencial QR para marcar asistencia; no tendrá acceso al Portal Docente. Puedes registrar a la misma persona por separado en Matemáticas y en Neurokids.
       </div>
       <div>
         <label class="label" for="docFoto">Foto (JPG/PNG, máx. 5 MB)</label>
@@ -1705,12 +1787,19 @@
           <input id="estApellidos" class="input" required minlength="2" maxlength="120" />
         </div>
       </div>
-      <div>
+      <div id="estAsignacionWrap">
         <label class="label" for="estAsignacion">Módulo, Horario y Docente (Vacantes en vivo)</label>
         <select id="estAsignacion" class="input" required>
           <option value="">Selecciona un módulo y horario...</option>
         </select>
         <p id="estVacanteAviso" class="mt-1 hidden text-xs font-semibold text-rose-600 dark:text-rose-400"></p>
+      </div>
+      <div id="estHorarioNeuroWrap" hidden>
+        <label class="label" for="estHorarioNeuro">Horario Neurokids (Vacantes en vivo · sin exigir Coach)</label>
+        <select id="estHorarioNeuro" class="input">
+          <option value="">Selecciona un horario...</option>
+        </select>
+        <p id="estVacanteNeuroAviso" class="mt-1 hidden text-xs font-semibold text-rose-600 dark:text-rose-400"></p>
       </div>
       <div class="rounded-xl border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950/60">
         <div class="grid gap-3 sm:grid-cols-2">
@@ -1917,9 +2006,9 @@
         </table>
       </div>
       <div class="mt-3 flex flex-wrap gap-1.5">
+        <button id="btnPortalNotasPdf" type="button" class="btn-dark !py-1.5 !px-3 text-xs">Exportar PDF</button>
         <button id="btnPortalNotasWhatsApp" type="button" class="btn-soft !py-1.5 !px-3 text-xs">Enviar notas por WhatsApp</button>
         <button id="btnPortalNotasCopiar" type="button" class="btn-soft !py-1.5 !px-3 text-xs">Copiar texto</button>
-        <button id="btnPortalNotasPdf" type="button" class="btn-soft !py-1.5 !px-3 text-xs">PDF de Notas</button>
       </div>
       <div class="mt-3 flex gap-2">
         <button type="button" class="btn-soft flex-1" data-cerrar="modalNotasExamen">Cerrar</button>
@@ -1991,7 +2080,7 @@
         <label class="label" for="horNombre">Nombre del turno</label>
         <input id="horNombre" class="input" required minlength="2" maxlength="80" placeholder="Ej. Turno Especial" />
       </div>
-      <div class="grid gap-3 sm:grid-cols-2">
+      <div class="grid gap-3 sm:grid-cols-3">
         <div>
           <label class="label" for="horInicio">Hora inicio</label>
           <input id="horInicio" type="time" class="input" required />
@@ -1999,6 +2088,10 @@
         <div>
           <label class="label" for="horFin">Hora fin</label>
           <input id="horFin" type="time" class="input" required />
+        </div>
+        <div>
+          <label class="label" for="horCapacidad">Aforo Neurokids</label>
+          <input id="horCapacidad" type="number" class="input" min="1" max="200" value="20" required />
         </div>
       </div>
       <label class="flex items-center gap-2 text-sm font-medium text-slate-600 dark:text-slate-300">
@@ -2168,6 +2261,217 @@
       <div class="flex flex-wrap gap-2 pt-2">
         <button type="button" id="btnHfReset" class="btn-soft text-xs">Restaurar fin del evento</button>
         <button type="submit" class="btn-primary flex-1">Guardar ajuste</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- ==================== MODAL NUEVO EN PRE-EVALUACIÓN ==================== -->
+<div id="modalPreevaluacion" class="fixed inset-0 z-[75] hidden items-center justify-center bg-slate-900/60 p-3 backdrop-blur-sm">
+  <div class="card max-h-[92vh] w-full max-w-xl animate-pop overflow-y-auto p-5">
+    <div class="mb-4 flex items-center justify-between">
+      <div>
+        <h2 class="text-lg font-bold text-slate-900 dark:text-white">Registrar en Pre-evaluación</h2>
+        <p class="text-xs text-slate-500 dark:text-slate-400">Lista de espera antes de asignar módulo, horario o activar QR.</p>
+      </div>
+      <button type="button" class="btn-soft h-9 w-9 !px-0" data-cerrar="modalPreevaluacion">✕</button>
+    </div>
+    <form id="formPreevaluacion" class="space-y-3">
+      <div class="grid gap-3 sm:grid-cols-2">
+        <div>
+          <label class="label" for="prePrograma">Programa</label>
+          <select id="prePrograma" class="input font-semibold" required>
+            <option value="MATEMATICAS">Matemáticas (Primaria y Secundaria)</option>
+            <option value="NEUROKIDS">Neurokids (Exclusivo Primaria)</option>
+          </select>
+        </div>
+        <div>
+          <label class="label" for="preFecha">Fecha de ingreso / evaluación</label>
+          <input id="preFecha" type="date" class="input" />
+        </div>
+      </div>
+      <div class="grid gap-3 sm:grid-cols-3">
+        <div>
+          <label class="label" for="preNivel">Nivel</label>
+          <select id="preNivel" class="input" required>
+            <option value="PRIMARIA">Primaria</option>
+            <option value="SECUNDARIA">Secundaria</option>
+          </select>
+        </div>
+        <div>
+          <label class="label" for="preGrado">Grado</label>
+          <select id="preGrado" class="input" required></select>
+        </div>
+        <div>
+          <label class="label" for="preEdad">Edad</label>
+          <input id="preEdad" type="number" class="input" min="1" max="99" placeholder="Ej. 10" />
+        </div>
+      </div>
+      <div class="grid gap-3 sm:grid-cols-2">
+        <div>
+          <label class="label" for="preNombres">Nombres</label>
+          <input id="preNombres" class="input" required minlength="2" maxlength="120" />
+        </div>
+        <div>
+          <label class="label" for="preApellidos">Apellidos</label>
+          <input id="preApellidos" class="input" required minlength="2" maxlength="120" />
+        </div>
+      </div>
+      <div class="grid gap-3 sm:grid-cols-2">
+        <div>
+          <label class="label" for="preApoderado">Responsable 1 (principal)</label>
+          <input id="preApoderado" class="input" maxlength="160" placeholder="Nombre completo" />
+        </div>
+        <div>
+          <label class="label" for="preTel1">Teléfono responsable 1</label>
+          <input id="preTel1" class="input" maxlength="40" placeholder="Ej. 987654321" />
+        </div>
+      </div>
+      <div class="grid gap-3 sm:grid-cols-2">
+        <div>
+          <label class="label" for="preApoderado2">Responsable 2 (opcional)</label>
+          <input id="preApoderado2" class="input" maxlength="150" placeholder="Ej. Mamá / Papá" />
+        </div>
+        <div>
+          <label class="label" for="preTel2">Teléfono responsable 2</label>
+          <input id="preTel2" class="input" maxlength="30" placeholder="Ej. 987654322" />
+        </div>
+      </div>
+      <div id="preModRecWrap">
+        <label class="label" for="preModRec">Módulo recomendado inicial (opcional)</label>
+        <select id="preModRec" class="input">
+          <option value="">Por definir tras la evaluación</option>
+        </select>
+      </div>
+      <div>
+        <label class="label" for="preObs">Observación inicial / resultado de capacidades</label>
+        <textarea id="preObs" rows="2" class="input" maxlength="2000" placeholder="Notas de la entrevista o prueba de capacidades..."></textarea>
+      </div>
+      <div class="flex gap-2 pt-2">
+        <button type="button" class="btn-soft flex-1" data-cerrar="modalPreevaluacion">Cancelar</button>
+        <button type="submit" class="btn-primary flex-1">Guardar en lista de espera</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- ==================== MODAL REGISTRAR EVALUACIÓN (PRE-EVALUACIÓN) ==================== -->
+<div id="modalRegistrarEvaluacion" class="fixed inset-0 z-[75] hidden items-center justify-center bg-slate-900/60 p-3 backdrop-blur-sm">
+  <div class="card w-full max-w-md animate-pop p-5">
+    <div class="mb-3 flex items-center justify-between">
+      <div>
+        <h2 class="text-lg font-bold text-slate-900 dark:text-white">Registrar evaluación</h2>
+        <p id="evalAlumnoMeta" class="text-xs text-slate-500 dark:text-slate-400"></p>
+      </div>
+      <button type="button" class="btn-soft h-9 w-9 !px-0" data-cerrar="modalRegistrarEvaluacion">✕</button>
+    </div>
+    <form id="formRegistrarEvaluacion" class="space-y-3">
+      <input type="hidden" id="evalEstId" />
+      <div>
+        <label class="label" for="evalFecha">Fecha de evaluación</label>
+        <input id="evalFecha" type="date" class="input" />
+      </div>
+      <div id="evalModRecWrap">
+        <label class="label" for="evalModRec">Módulo recomendado</label>
+        <select id="evalModRec" class="input">
+          <option value="">Sin módulo recomendado</option>
+        </select>
+      </div>
+      <div>
+        <label class="label" for="evalObs">Resultado de capacidades y recomendación</label>
+        <textarea id="evalObs" rows="3" class="input" required maxlength="2000" placeholder="Ej. Buen dominio en operaciones básicas, recomendado para Módulo 5..."></textarea>
+      </div>
+      <div class="flex gap-2 pt-1">
+        <button type="button" class="btn-soft flex-1" data-cerrar="modalRegistrarEvaluacion">Cancelar</button>
+        <button type="submit" class="btn-primary flex-1">Guardar evaluación</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- ==================== MODAL ASIGNAR MÓDULO Y MATRICULAR ==================== -->
+<div id="modalAsignarMatricula" class="fixed inset-0 z-[75] hidden items-center justify-center bg-slate-900/60 p-3 backdrop-blur-sm">
+  <div class="card max-h-[92vh] w-full max-w-xl animate-pop overflow-y-auto p-5">
+    <div class="mb-3 flex items-center justify-between">
+      <div>
+        <h2 class="text-lg font-bold text-slate-900 dark:text-white">Asignar y formalizar matrícula</h2>
+        <p id="asigMatAlumnoMeta" class="text-xs font-medium text-slate-500 dark:text-slate-400"></p>
+      </div>
+      <button type="button" class="btn-soft h-9 w-9 !px-0" data-cerrar="modalAsignarMatricula">✕</button>
+    </div>
+    <form id="formAsignarMatricula" class="space-y-3">
+      <input type="hidden" id="asigMatEstId" />
+      <input type="hidden" id="asigMatPrograma" />
+      <div id="asigMatEvalBox" class="rounded-xl border border-amber-200 bg-amber-50/70 px-3 py-2 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200" hidden></div>
+
+      <div id="asigMatClaseWrap">
+        <label class="label" for="asigMatAsignacion">Módulo, Horario y Docente (Vacantes en vivo)</label>
+        <select id="asigMatAsignacion" class="input">
+          <option value="">Selecciona una clase...</option>
+        </select>
+      </div>
+
+      <div id="asigMatHorarioWrap" hidden>
+        <label class="label" for="asigMatHorario">Horario Neurokids (Vacantes en vivo · sin exigir Coach)</label>
+        <select id="asigMatHorario" class="input">
+          <option value="">Selecciona un horario...</option>
+        </select>
+      </div>
+
+      <div id="asigMatDiasWrap" class="rounded-xl border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950/60" hidden>
+        <div class="grid gap-3 sm:grid-cols-2">
+          <div>
+            <label class="label" for="asigMatDias">Días de asistencia</label>
+            <select id="asigMatDias" class="input">
+              <option value="LMV">L-M-V (Lun, Mié, Vie)</option>
+              <option value="MJS">M-J-S (Mar, Jue, Sáb)</option>
+              <option value="LUN_SAB">Lun–Sáb (Avance Doble diario)</option>
+            </select>
+          </div>
+          <div>
+            <label class="label" for="asigMatHorarioExtra">Segundo turno (opcional)</label>
+            <select id="asigMatHorarioExtra" class="input">
+              <option value="">Sin segundo turno</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid gap-3 sm:grid-cols-2">
+        <div>
+          <label class="label" for="asigMatAdelanto">Adelanto (S/)</label>
+          <input id="asigMatAdelanto" type="number" class="input" min="0" step="0.01" value="0.00" required />
+        </div>
+        <div>
+          <label class="label" for="asigMatSaldo">Saldo pendiente (S/)</label>
+          <input id="asigMatSaldo" type="number" class="input" min="0" step="0.01" value="0.00" required />
+        </div>
+      </div>
+
+      <div class="grid gap-3 sm:grid-cols-2">
+        <div>
+          <label class="label" for="asigMatInicio">Fecha comienzo</label>
+          <input id="asigMatInicio" type="date" class="input" required />
+        </div>
+        <div>
+          <label class="label" for="asigMatFin">Fecha finalización</label>
+          <input id="asigMatFin" type="date" class="input" required />
+        </div>
+      </div>
+
+      <div>
+        <label class="label" for="asigMatObs">Observación de evaluación (opcional)</label>
+        <input id="asigMatObs" class="input" maxlength="2000" placeholder="Resultado final o notas..." />
+      </div>
+
+      <label class="flex cursor-pointer items-center gap-2 text-sm font-semibold text-slate-700 dark:text-slate-200">
+        <input id="asigMatActa" type="checkbox" class="h-4 w-4 rounded border-slate-300 text-emerald-600" />
+        Generar Acta de Compromiso de Recojo (tolerancia 15 min)
+      </label>
+
+      <div class="flex gap-2 pt-2">
+        <button type="button" class="btn-soft flex-1" data-cerrar="modalAsignarMatricula">Cancelar</button>
+        <button type="submit" class="btn-primary flex-1">Confirmar y Matricular</button>
       </div>
     </form>
   </div>

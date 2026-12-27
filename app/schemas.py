@@ -14,6 +14,7 @@ EstadoEstudiante = Literal["PRESENTE", "TARDANZA", "FALTA"]
 VigenciaQR = Literal["VIGENTE", "GRACIA", "CADUCADO"]
 Nivel = Literal["PRIMARIA", "SECUNDARIA"]
 Programa = Literal["MATEMATICAS", "NEUROKIDS"]
+EstadoMatricula = Literal["MATRICULADO", "PREEVALUACION"]
 SemaforoVacante = Literal["VERDE", "AMBAR", "ROJO"]
 DiasAsistencia = Literal["LMV", "MJS", "LUN_SAB"]
 
@@ -88,6 +89,8 @@ class DocenteCreate(BaseModel):
     especialidad: str = Field(default="", max_length=140)
     tarifa_por_hora: float = Field(default=0.0, ge=0, le=100000)
     activo: bool = True
+    programa_docente: Programa = "MATEMATICAS"
+    acceso_portal: bool = True
     email: Optional[EmailStr] = None
     password: Optional[str] = Field(default=None, min_length=6, max_length=128)
 
@@ -113,6 +116,8 @@ class DocenteUpdate(BaseModel):
     especialidad: Optional[str] = Field(default=None, max_length=140)
     tarifa_por_hora: Optional[float] = Field(default=None, ge=0, le=100000)
     activo: Optional[bool] = None
+    programa_docente: Optional[Programa] = None
+    acceso_portal: Optional[bool] = None
     email: Optional[EmailStr] = None
     password: Optional[str] = Field(default=None, min_length=6, max_length=128)
 
@@ -148,6 +153,8 @@ class DocenteOut(ORMModel):
     iniciales: str
     email: Optional[str] = None
     rol: str = "DOCENTE"
+    programa_docente: Programa = "MATEMATICAS"
+    acceso_portal: bool = True
     tiene_acceso: bool = False
 
 
@@ -409,6 +416,7 @@ class HorarioCreate(BaseModel):
     hora_inicio: time
     hora_fin: time
     requiere_acta_recojo: bool = False
+    capacidad_maxima: int = Field(default=20, ge=1, le=200)
     activo: bool = True
 
     @model_validator(mode="after")
@@ -423,6 +431,7 @@ class HorarioUpdate(BaseModel):
     hora_inicio: Optional[time] = None
     hora_fin: Optional[time] = None
     requiere_acta_recojo: Optional[bool] = None
+    capacidad_maxima: Optional[int] = Field(default=None, ge=1, le=200)
     activo: Optional[bool] = None
 
 
@@ -432,8 +441,27 @@ class HorarioOut(ORMModel):
     hora_inicio: time
     hora_fin: time
     requiere_acta_recojo: bool = False
+    capacidad_maxima: int = 20
     activo: bool
     rango_texto: str = ""
+
+
+class VacanteHorarioNeurokidsOut(BaseModel):
+    horario_id: int
+    nombre: str
+    hora_inicio: time
+    hora_fin: time
+    rango_texto: str
+    requiere_acta_recojo: bool = False
+    capacidad_maxima: int = 20
+    matriculados_actuales: int = 0
+    vacantes_disponibles: int = 20
+    ocupacion_lmv: int = 0
+    ocupacion_mjs: int = 0
+    vacantes_lmv: int = 20
+    vacantes_mjs: int = 20
+    semaforo: SemaforoVacante = "VERDE"
+    activo: bool = True
 
 
 class ModuloCreate(BaseModel):
@@ -527,10 +555,15 @@ class EstudianteBase(BaseModel):
     apoderado_telefono: str = Field(default="", max_length=40)
     apoderado_2_nombre: Optional[str] = Field(default="", max_length=150)
     telefono_apoderado_2: Optional[str] = Field(default="", max_length=30)
-    fecha_comienzo: date
-    fecha_finalizacion: date
+    fecha_comienzo: Optional[date] = None
+    fecha_finalizacion: Optional[date] = None
     docente_id: Optional[int] = Field(default=None, gt=0)
     asignacion_id: Optional[int] = Field(default=None, gt=0)
+    horario_id: Optional[int] = Field(default=None, gt=0)
+    estado_matricula: EstadoMatricula = "MATRICULADO"
+    observacion_preevaluacion: Optional[str] = Field(default="", max_length=2000)
+    fecha_preevaluacion: Optional[date] = None
+    modulo_recomendado_id: Optional[int] = Field(default=None, gt=0)
     genera_acta_recojo: Optional[bool] = None
     dias_asistencia: DiasAsistencia = "LMV"
     es_avance_doble: bool = False
@@ -553,6 +586,7 @@ class EstudianteBase(BaseModel):
         "apoderado_telefono",
         "apoderado_2_nombre",
         "telefono_apoderado_2",
+        "observacion_preevaluacion",
         mode="before",
     )
     @classmethod
@@ -561,7 +595,12 @@ class EstudianteBase(BaseModel):
 
     @model_validator(mode="after")
     def _fechas_y_grado_validos(self):
-        if self.fecha_finalizacion < self.fecha_comienzo:
+        if self.estado_matricula == "MATRICULADO":
+            if self.fecha_comienzo is None or self.fecha_finalizacion is None:
+                raise ValueError("Debes indicar fecha de comienzo y fecha de finalización.")
+            if self.fecha_finalizacion < self.fecha_comienzo:
+                raise ValueError("La fecha de finalización no puede ser anterior a la fecha de comienzo.")
+        elif self.fecha_comienzo and self.fecha_finalizacion and self.fecha_finalizacion < self.fecha_comienzo:
             raise ValueError("La fecha de finalización no puede ser anterior a la fecha de comienzo.")
         if self.programa == "NEUROKIDS" and self.nivel != "PRIMARIA":
             raise ValueError("El programa Neurokids es exclusivo para nivel Primaria.")
@@ -575,6 +614,79 @@ class EstudianteBase(BaseModel):
 
 class EstudianteCreate(EstudianteBase):
     pass
+
+
+class EstudiantePreevaluacionCreate(BaseModel):
+    nombres: str = Field(min_length=2, max_length=120)
+    apellidos: str = Field(min_length=2, max_length=120)
+    programa: Programa = "MATEMATICAS"
+    nivel: Nivel = "PRIMARIA"
+    grado: str = Field(min_length=1, max_length=80)
+    edad: Optional[int] = Field(default=None, ge=1, le=99)
+    apoderado_nombre: str = Field(default="", max_length=160)
+    apoderado_telefono: str = Field(default="", max_length=40)
+    apoderado_2_nombre: Optional[str] = Field(default="", max_length=150)
+    telefono_apoderado_2: Optional[str] = Field(default="", max_length=30)
+    observacion_preevaluacion: str = Field(default="", max_length=2000)
+    fecha_preevaluacion: Optional[date] = None
+    modulo_recomendado_id: Optional[int] = Field(default=None, gt=0)
+
+    @field_validator(
+        "nombres",
+        "apellidos",
+        "grado",
+        "apoderado_nombre",
+        "apoderado_telefono",
+        "apoderado_2_nombre",
+        "telefono_apoderado_2",
+        "observacion_preevaluacion",
+        mode="before",
+    )
+    @classmethod
+    def _texto_limpio(cls, v) -> str:
+        return " ".join(str(v or "").split())
+
+    @model_validator(mode="after")
+    def _validar_programa_grado(self):
+        if self.programa == "NEUROKIDS" and self.nivel != "PRIMARIA":
+            raise ValueError("El programa Neurokids es exclusivo para nivel Primaria.")
+        permitidos = GRADOS_VALIDOS.get(self.nivel, ())
+        if self.grado not in permitidos:
+            raise ValueError(f"El grado '{self.grado}' no corresponde al nivel {self.nivel}.")
+        return self
+
+
+class EstudiantePreevaluacionUpdate(BaseModel):
+    observacion_preevaluacion: str = Field(default="", max_length=2000)
+    modulo_recomendado_id: Optional[int] = Field(default=None, gt=0)
+    fecha_preevaluacion: Optional[date] = None
+
+    @field_validator("observacion_preevaluacion", mode="before")
+    @classmethod
+    def _limpiar_obs(cls, v) -> str:
+        return " ".join(str(v or "").split())
+
+
+class AsignarMatriculaIn(BaseModel):
+    observacion_preevaluacion: Optional[str] = Field(default=None, max_length=2000)
+    modulo_recomendado_id: Optional[int] = Field(default=None, gt=0)
+    asignacion_id: Optional[int] = Field(default=None, gt=0)
+    horario_id: Optional[int] = Field(default=None, gt=0)
+    dias_asistencia: DiasAsistencia = "LMV"
+    es_avance_doble: bool = False
+    horario_extra_id: Optional[int] = Field(default=None, gt=0)
+    dias_horario_extra: Optional[DiasAsistencia] = None
+    adelanto: Decimal = Field(default=Decimal("0.00"), ge=0, le=1000000)
+    saldo: Decimal = Field(default=Decimal("0.00"), ge=0, le=1000000)
+    fecha_comienzo: date
+    fecha_finalizacion: date
+    genera_acta_recojo: Optional[bool] = None
+
+    @model_validator(mode="after")
+    def _validar_fechas(self):
+        if self.fecha_finalizacion < self.fecha_comienzo:
+            raise ValueError("La fecha de finalización no puede ser anterior a la fecha de comienzo.")
+        return self
 
 
 class EstudianteUpdate(BaseModel):
@@ -595,6 +707,11 @@ class EstudianteUpdate(BaseModel):
     fecha_finalizacion: Optional[date] = None
     docente_id: Optional[int] = Field(default=None, gt=0)
     asignacion_id: Optional[int] = Field(default=None, gt=0)
+    horario_id: Optional[int] = Field(default=None, gt=0)
+    estado_matricula: Optional[EstadoMatricula] = None
+    observacion_preevaluacion: Optional[str] = Field(default=None, max_length=2000)
+    fecha_preevaluacion: Optional[date] = None
+    modulo_recomendado_id: Optional[int] = Field(default=None, gt=0)
     qr_activo: Optional[bool] = None
     genera_acta_recojo: Optional[bool] = None
     dias_asistencia: Optional[DiasAsistencia] = None
@@ -632,8 +749,14 @@ class EstudianteOut(ORMModel):
     docente_id: Optional[int] = None
     docente_nombre: str = "Sin asignar"
     asignacion_id: Optional[int] = None
+    horario_id: Optional[int] = None
     modulo_nombre: str = "Sin módulo"
     horario_texto: str = "Sin horario"
+    estado_matricula: EstadoMatricula = "MATRICULADO"
+    observacion_preevaluacion: str = ""
+    fecha_preevaluacion: Optional[date] = None
+    modulo_recomendado_id: Optional[int] = None
+    modulo_recomendado_nombre: str = ""
     qr_token: str
     qr_activo: bool
     genera_acta_recojo: bool = False

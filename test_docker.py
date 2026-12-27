@@ -349,8 +349,46 @@ async def main():
             else:
                 saltar("permisos de ADMIN", f"no existe la cuenta admin en esta base ({r.status_code})")
 
+            # Coach de Neurokids: mismo nombre que docente de Matemáticas, sin portal (solo QR) + bloqueo 403
+            r_nk_doc = await c.post("/api/docentes", headers=H, json={
+                "nombres": "Ana Maria",
+                "apellidos": f"Quispe Rojas {MARCA}",
+                "especialidad": "Neurokids",
+                "programa_docente": "NEUROKIDS",
+                "tarifa_por_hora": 10,
+                "activo": True,
+                "email": f"ignorado.{MARCA}@academia.pe",
+                "password": "ClaveIgnorada123",
+            })
+            nk_ok = (
+                r_nk_doc.status_code == 201
+                and r_nk_doc.json().get("programa_docente") == "NEUROKIDS"
+                and r_nk_doc.json().get("acceso_portal") is False
+                and r_nk_doc.json().get("email") is None
+                and r_nk_doc.json().get("tiene_acceso") is False
+                and str(r_nk_doc.json().get("qr_token", "")).startswith("DOC-")
+            )
+            check("Coach Neurokids (mismo nombre permitido, sin portal, solo QR)", nk_ok, r_nk_doc.text[:140])
+            if r_nk_doc.status_code == 201:
+                nk_did = r_nk_doc.json()["id"]
+                CREADOS["docentes"].append(nk_did)
+                r_nk_qr = await c.get(f"/api/docentes/{nk_did}/credencial", headers=H)
+                check("credencial PNG de Coach Neurokids", r_nk_qr.status_code == 200 and r_nk_qr.content[:4] == b"\x89PNG", str(r_nk_qr.status_code))
+
+            # Bloqueo 403 al intentar iniciar sesión si el docente no tiene acceso al portal
+            r_no_port = await c.put(f"/api/docentes/{did}", headers=H, json={
+                "email": f"bloqueado.{MARCA}@academia.pe",
+                "password": "ClaveBloq123",
+                "acceso_portal": False,
+            })
+            r_bloq_login = await c.post("/api/auth/login", json={
+                "email": f"bloqueado.{MARCA}@academia.pe",
+                "password": "ClaveBloq123",
+            })
+            check("bloqueo 403 en login si docente sin acceso portal", r_no_port.status_code == 200 and r_bloq_login.status_code == 403, f"put={r_no_port.status_code} login={r_bloq_login.status_code}")
+
             # Límite de docentes activos (relativo al estado inicial)
-            creados = 1  # el primero ya se creó arriba
+            creados = len(CREADOS["docentes"])
             fallo_limite = None
             i = 0
             while activos_inicial + creados < MAX_DOCENTES:

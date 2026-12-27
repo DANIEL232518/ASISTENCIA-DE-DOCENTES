@@ -896,6 +896,207 @@ async def main() -> None:
                 f"doc={r_doc_mark.status_code} pdf={r_imp_asist.status_code}",
             )
 
+            # 11. PDF individual y PDF Consolidado de Notas desde el Portal Docente
+            r_doc_pdf_ex = await c.get(
+                f"/api/academico/examenes/{ex_id}/imprimible",
+                headers=h_doc_a,
+                params={"autoprint": "0"},
+            )
+            r_doc_pdf_cons = await c.get(
+                "/api/academico/notas/consolidado/imprimible",
+                headers=h_doc_a,
+                params={"asignacion_id": asig_a1, "autoprint": "0"},
+            )
+            check(
+                "Portal Docente: PDF individual y PDF consolidado de notas -> 200",
+                r_doc_pdf_ex.status_code == 200
+                and "@media print" in r_doc_pdf_ex.text
+                and r_doc_pdf_cons.status_code == 200
+                and "Consolidado de Notas" in r_doc_pdf_cons.text
+                and f"Docente A Prueba {MARCA}" in r_doc_pdf_cons.text,
+                f"ind={r_doc_pdf_ex.status_code} cons={r_doc_pdf_cons.status_code}",
+            )
+
+            # 12. Matrícula en NEUROKIDS solo con horario_id (sin exigir Coach ni AsignacionDocente)
+            r_vac_nk_antes = await c.get("/api/horarios/vacantes-neurokids", headers=h_dir)
+            vac_h1_antes = next((h for h in r_vac_nk_antes.json() if h["horario_id"] == hor_1), None) if r_vac_nk_antes.status_code == 200 else None
+            r_est_nk_hor = await c.post(
+                "/api/estudiantes",
+                headers=h_dir,
+                json={
+                    "programa": "NEUROKIDS",
+                    "nombres": "Sofia",
+                    "apellidos": f"SoloHorario {MARCA}",
+                    "nivel": "PRIMARIA",
+                    "grado": "2° Primaria",
+                    "apoderado_nombre": "Elena Solo",
+                    "apoderado_telefono": "988111222",
+                    "fecha_comienzo": hoy.isoformat(),
+                    "fecha_finalizacion": (hoy + timedelta(days=30)).isoformat(),
+                    "horario_id": hor_1,
+                    "asignacion_id": None,
+                    "docente_id": None,
+                    "dias_asistencia": "LMV",
+                },
+            )
+            check(
+                "matricular en NEUROKIDS solo con horario_id (sin asignacion ni coach) -> 201",
+                r_est_nk_hor.status_code == 201
+                and r_est_nk_hor.json()["horario_id"] == hor_1
+                and r_est_nk_hor.json()["asignacion_id"] is None
+                and r_est_nk_hor.json()["docente_id"] is None,
+                r_est_nk_hor.text[:140],
+            )
+            if r_est_nk_hor.status_code == 201:
+                est_nk_hor_id = r_est_nk_hor.json()["id"]
+                CREADOS["estudiantes"].append(est_nk_hor_id)
+                r_vac_nk_desp = await c.get("/api/horarios/vacantes-neurokids", headers=h_dir)
+                vac_h1_desp = next((h for h in r_vac_nk_desp.json() if h["horario_id"] == hor_1), None) if r_vac_nk_desp.status_code == 200 else None
+                check(
+                    "vacantes Neurokids por horario descuentan cupo L-M-V en vivo",
+                    vac_h1_antes is not None
+                    and vac_h1_desp is not None
+                    and vac_h1_desp["ocupacion_lmv"] == vac_h1_antes["ocupacion_lmv"] + 1,
+                    f"antes={vac_h1_antes['ocupacion_lmv'] if vac_h1_antes else '?'} desp={vac_h1_desp['ocupacion_lmv'] if vac_h1_desp else '?'}",
+                )
+
+            # 13. Coach Neurokids con mismo nombre que Docente A (sin portal) + bloqueo 403 si accede al portal
+            r_coach_dup = await c.post(
+                "/api/docentes",
+                headers=h_dir,
+                json={
+                    "nombres": "Docente A",
+                    "apellidos": f"Prueba {MARCA}",
+                    "especialidad": "Coach Neurokids",
+                    "programa_docente": "NEUROKIDS",
+                    "tarifa_por_hora": 12,
+                    "activo": True,
+                },
+            )
+            check(
+                "permitir mismo nombre en NEUROKIDS (Coach sin portal, solo QR) y en MATEMATICAS",
+                r_coach_dup.status_code == 201
+                and r_coach_dup.json()["programa_docente"] == "NEUROKIDS"
+                and r_coach_dup.json()["acceso_portal"] is False
+                and r_coach_dup.json()["email"] is None,
+                r_coach_dup.text[:140],
+            )
+            if r_coach_dup.status_code == 201:
+                CREADOS["docentes"].append(r_coach_dup.json()["id"])
+
+            # 14. Cuadro de mérito agrupado por clase exacta (Docente + Módulo + Horario) + Diploma con docente y alumno
+            r_mer_cls = await c.get(
+                "/api/academico/merito",
+                headers=h_dir,
+                params={"programa": "MATEMATICAS", "asignacion_id": asig_a1},
+            )
+            clases_mer = r_mer_cls.json().get("clases", []) if r_mer_cls.status_code == 200 else []
+            prim_cl = clases_mer[0] if clases_mer else {}
+            r_dip_cls = await c.get(
+                f"/api/academico/diploma/{est_vig['id']}",
+                headers=h_dir,
+                params={"asignacion_id": asig_a1, "autoprint": "0"},
+            )
+            check(
+                "mérito agrupado por clase exacta (docente+módulo+horario) y diploma con docente y alumno",
+                r_mer_cls.status_code == 200
+                and len(clases_mer) == 1
+                and prim_cl.get("docente_nombre") == f"Docente A Prueba {MARCA}"
+                and prim_cl.get("modulo_nombre") == f"Módulo 5 · {MARCA}"
+                and bool(prim_cl.get("horario_nombre"))
+                and prim_cl["ranking"][0].get("estudiante_nombre") == f"Mateo Vigente {MARCA}"
+                and r_dip_cls.status_code == 200
+                and f"Prof. Docente A Prueba {MARCA}" in r_dip_cls.text
+                and f"Mateo Vigente {MARCA}" in r_dip_cls.text,
+                f"mer={r_mer_cls.status_code} clases={len(clases_mer)} dip={r_dip_cls.status_code}",
+            )
+
+            # 15. Flujo completo de Lista de Pre-evaluación (espera -> evaluar -> asignar módulo y matricular)
+            r_asig_antes = await c.get("/api/asignaciones", headers=h_dir, params={"programa": "MATEMATICAS"})
+            a2_antes = next((x for x in r_asig_antes.json() if x["id"] == asig_a2), None)
+            r_pre = await c.post(
+                "/api/estudiantes/preevaluacion",
+                headers=h_dir,
+                json={
+                    "programa": "MATEMATICAS",
+                    "nombres": "Valeria",
+                    "apellidos": f"Espera {MARCA}",
+                    "nivel": "SECUNDARIA",
+                    "grado": "2° Secundaria",
+                    "edad": 13,
+                    "apoderado_nombre": "Rosa Espera",
+                    "apoderado_telefono": "999000111",
+                    "apoderado_2_nombre": "Papá Espera",
+                    "telefono_apoderado_2": "999000222",
+                    "observacion_preevaluacion": "Ingreso inicial para prueba diagnóstica",
+                },
+            )
+            check(
+                "crear estudiante en Pre-evaluación sin módulo/horario (qr_activo=False)",
+                r_pre.status_code == 201
+                and r_pre.json()["estado_matricula"] == "PREEVALUACION"
+                and r_pre.json()["qr_activo"] is False
+                and r_pre.json()["asignacion_id"] is None,
+                r_pre.text[:140],
+            )
+            if r_pre.status_code == 201:
+                pre_est = r_pre.json()
+                pre_id = pre_est["id"]
+                CREADOS["estudiantes"].append(pre_id)
+
+                r_list_mat = await c.get("/api/estudiantes", headers=h_dir, params={"programa": "MATEMATICAS"})
+                r_list_pre = await c.get("/api/estudiantes", headers=h_dir, params={"programa": "MATEMATICAS", "estado_matricula": "PREEVALUACION"})
+                r_ll_pre = await c.get("/api/academico/llamar-lista", headers=h_dir, params={"programa": "MATEMATICAS", "fecha": hoy.isoformat(), "horario_id": hor_2})
+                ids_ll_all = {a["id"] for a in (r_ll_pre.json().get("alumnos", []) + r_ll_pre.json().get("otros_alumnos", []))}
+                r_scan_pre = await c.post("/api/portal/asistencias/escaneo", headers=h_doc_a, json={"qr_token": pre_est["qr_token"], "estado": "PRESENTE"})
+                check(
+                    "Pre-evaluación excluido de matriculados, de Llamar Lista y bloqueado en escaneo (403)",
+                    all(e["id"] != pre_id for e in r_list_mat.json())
+                    and any(e["id"] == pre_id for e in r_list_pre.json())
+                    and pre_id not in ids_ll_all
+                    and r_scan_pre.status_code == 403,
+                    f"scan={r_scan_pre.status_code}",
+                )
+
+                r_eval = await c.patch(
+                    f"/api/estudiantes/{pre_id}/preevaluacion",
+                    headers=h_dir,
+                    json={
+                        "observacion_preevaluacion": "Alto rendimiento algebraico, apta para Módulo 13",
+                        "modulo_recomendado_id": mod_sec_id,
+                    },
+                )
+                check(
+                    "registrar evaluación de capacidades y módulo recomendado -> 200",
+                    r_eval.status_code == 200 and r_eval.json()["modulo_recomendado_id"] == mod_sec_id,
+                    r_eval.text[:120],
+                )
+
+                r_prom = await c.post(
+                    f"/api/estudiantes/{pre_id}/asignar-matricula",
+                    headers=h_dir,
+                    json={
+                        "asignacion_id": asig_a2,
+                        "adelanto": 100,
+                        "saldo": 50,
+                        "fecha_comienzo": hoy.isoformat(),
+                        "fecha_finalizacion": (hoy + timedelta(days=30)).isoformat(),
+                    },
+                )
+                r_asig_desp = await c.get("/api/asignaciones", headers=h_dir, params={"programa": "MATEMATICAS"})
+                a2_desp = next((x for x in r_asig_desp.json() if x["id"] == asig_a2), None)
+                check(
+                    "promover Pre-evaluación a MATRICULADO (activa QR y descuenta vacante)",
+                    r_prom.status_code == 200
+                    and r_prom.json()["estado_matricula"] == "MATRICULADO"
+                    and r_prom.json()["qr_activo"] is True
+                    and r_prom.json()["asignacion_id"] == asig_a2
+                    and a2_antes is not None
+                    and a2_desp is not None
+                    and a2_desp["matriculados_actuales"] == a2_antes["matriculados_actuales"] + 1,
+                    r_prom.text[:140],
+                )
+
         finally:
             if h_dir:
                 await limpiar(c, h_dir)

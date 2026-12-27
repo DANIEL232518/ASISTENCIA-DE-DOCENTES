@@ -1988,9 +1988,11 @@ async function cargarDocentes() {
   cambiarTabDocentes(state.docentesTab || 'fichas');
   const incluir = $('#docInactivos').checked;
   const q = $('#docBuscar').value.trim();
+  const prog = $('#docFiltroPrograma') ? $('#docFiltroPrograma').value : '';
   const params = new URLSearchParams();
   if (incluir) params.set('incluir_inactivos', 'true');
   if (q) params.set('q', q);
+  if (prog) params.set('programa', prog);
 
   const docentes = await api(`/api/docentes?${params.toString()}`);
   state.docentesTodos = docentes;
@@ -1998,7 +2000,7 @@ async function cargarDocentes() {
 
   // Contador global de activos (independiente del filtro)
   let totalActivos = activos;
-  if (q || incluir) {
+  if (q || incluir || prog) {
     const todos = await api('/api/docentes');
     totalActivos = todos.length;
   }
@@ -2014,21 +2016,28 @@ async function cargarDocentes() {
   const lista = $('#listaDocentes');
   $('#docVacio').hidden = docentes.length > 0;
   lista.innerHTML = docentes
-    .map(
-      (d) => `
+    .map((d) => {
+      const esNeuro = (d.programa_docente || 'MATEMATICAS') === 'NEUROKIDS';
+      const progBadge = esNeuro
+        ? '<span class="badge bg-sky-100 text-sky-800 dark:bg-sky-900/50 dark:text-sky-200">Neurokids · Solo QR</span>'
+        : '<span class="badge-neutral">Matemáticas</span>';
+      return `
     <div class="card card-hover p-4 ${d.activo ? '' : 'opacity-60'}">
       <div class="flex items-start gap-3">
         <img src="${esc(d.foto_path)}" alt="" class="h-16 w-16 shrink-0 rounded-xl object-cover ring-2 ring-slate-200 dark:ring-slate-800"
              onerror="this.src='/static/img/icon-192.png'" />
         <div class="min-w-0 flex-1">
+          <div class="mb-1 flex flex-wrap items-center gap-1.5">
+            ${progBadge}
+          </div>
           <p class="truncate font-bold text-slate-900 dark:text-white">${esc(d.nombre_completo)}</p>
-          <p class="truncate text-xs font-medium text-slate-500 dark:text-slate-400">${esc(d.especialidad || 'Sin especialidad')}</p>
+          <p class="truncate text-xs font-medium text-slate-500 dark:text-slate-400">${esc(d.especialidad || (esNeuro ? 'Coach Neurokids' : 'Sin especialidad'))}</p>
           <p class="mt-1 font-mono text-xs font-bold text-emerald-600 dark:text-emerald-400">${esc(d.qr_token)}</p>
           <p class="mt-1 text-xs font-semibold ${d.tarifa_por_hora > 0 ? 'text-slate-600 dark:text-slate-300' : 'text-rose-500'}">
             ${d.tarifa_por_hora > 0 ? `Tarifa: ${soles(d.tarifa_por_hora)} / hora` : 'Sin tarifa por hora'}
           </p>
           <p class="mt-0.5 truncate text-[11px] font-medium ${d.tiene_acceso ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-400'}">
-            ${d.tiene_acceso ? `Portal: ${esc(d.email)}` : 'Sin acceso al portal'}
+            ${esNeuro ? 'Solo asistencia QR (sin panel)' : d.tiene_acceso ? `Portal: ${esc(d.email)}` : 'Sin acceso al portal'}
           </p>
         </div>
         <span class="${d.activo ? 'badge-puntual' : 'badge-neutral'}">${d.activo ? 'Activo' : 'Inactivo'}</span>
@@ -2055,8 +2064,8 @@ async function cargarDocentes() {
             : ''
         }
       </div>
-    </div>`
-    )
+    </div>`;
+    })
     .join('');
 
   $$('[data-credencial]', lista).forEach((btn) => {
@@ -2114,6 +2123,17 @@ async function cargarDocentes() {
   });
 }
 
+function sincronizarProgramaDocente() {
+  const prog = $('#docPrograma') ? $('#docPrograma').value : 'MATEMATICAS';
+  const esNeuro = prog === 'NEUROKIDS';
+  if ($('#docPortalWrap')) $('#docPortalWrap').hidden = esNeuro;
+  if ($('#docNeurokidsAviso')) $('#docNeurokidsAviso').hidden = !esNeuro;
+  if (esNeuro) {
+    if ($('#docEmail')) $('#docEmail').value = '';
+    if ($('#docPassword')) $('#docPassword').value = '';
+  }
+}
+
 function abrirFormDocente(id = null) {
   const form = $('#formDocente');
   form.reset();
@@ -2124,6 +2144,7 @@ function abrirFormDocente(id = null) {
       $('#modalDocenteTitulo').textContent = `Editar a ${d.nombre_completo}`;
       $('#docNombres').value = d.nombres;
       $('#docApellidos').value = d.apellidos;
+      if ($('#docPrograma')) $('#docPrograma').value = d.programa_docente || 'MATEMATICAS';
       $('#docEspecialidad').value = d.especialidad || '';
       $('#docTarifa').value = Number(d.tarifa_por_hora || 0).toFixed(2);
       $('#docEmail').value = d.email || '';
@@ -2131,11 +2152,13 @@ function abrirFormDocente(id = null) {
       $('#docActivo').checked = !!d.activo;
     }
   } else {
-    $('#modalDocenteTitulo').textContent = 'Nuevo docente';
+    $('#modalDocenteTitulo').textContent = 'Nuevo docente / coach';
+    if ($('#docPrograma')) $('#docPrograma').value = 'MATEMATICAS';
     $('#docEmail').value = '';
     $('#docPassword').value = '';
     $('#docActivo').checked = true;
   }
+  sincronizarProgramaDocente();
   abrirModal('modalDocente');
 }
 
@@ -2159,15 +2182,26 @@ function enlazarDocentes() {
   $('#btnNuevoDocente').addEventListener('click', () => abrirFormDocente(null));
   $('#docBuscar').addEventListener('input', debounce(() => cargarDocentes(), 350));
   $('#docInactivos').addEventListener('change', () => cargarDocentes());
+  if ($('#docFiltroPrograma')) $('#docFiltroPrograma').addEventListener('change', () => cargarDocentes());
+  if ($('#credFiltroPrograma')) {
+    $('#credFiltroPrograma').addEventListener('change', () =>
+      pintarCredenciales($('#credBuscar') ? $('#credBuscar').value : '')
+    );
+  }
+  if ($('#docPrograma')) $('#docPrograma').addEventListener('change', sincronizarProgramaDocente);
 
   form.addEventListener('submit', async (ev) => {
     ev.preventDefault();
     const id = $('#docId').value;
-    const emailVal = ($('#docEmail') ? $('#docEmail').value : '').trim();
-    const passVal = $('#docPassword') ? $('#docPassword').value : '';
+    const programa_docente = $('#docPrograma') ? $('#docPrograma').value : 'MATEMATICAS';
+    const esNeuro = programa_docente === 'NEUROKIDS';
+    const emailVal = esNeuro ? '' : ($('#docEmail') ? $('#docEmail').value : '').trim();
+    const passVal = esNeuro ? '' : ($('#docPassword') ? $('#docPassword').value : '');
     const payload = {
       nombres: $('#docNombres').value.trim(),
       apellidos: $('#docApellidos').value.trim(),
+      programa_docente,
+      acceso_portal: !esNeuro,
       especialidad: $('#docEspecialidad').value.trim(),
       tarifa_por_hora: Number($('#docTarifa').value || 0),
       activo: $('#docActivo').checked,
@@ -2212,7 +2246,9 @@ async function cargarCredenciales() {
 
 function pintarCredenciales(filtro = '') {
   const texto = (filtro || '').trim().toLowerCase();
+  const progFiltro = $('#credFiltroPrograma') ? $('#credFiltroPrograma').value : '';
   const docentes = state.credenciales.filter((d) => {
+    if (progFiltro && (d.programa_docente || 'MATEMATICAS') !== progFiltro) return false;
     if (!texto) return true;
     return (
       (d.nombre_completo || '').toLowerCase().includes(texto) ||
@@ -2223,12 +2259,13 @@ function pintarCredenciales(filtro = '') {
   const tbody = $('#listaCredenciales');
   $('#credVacio').hidden = state.credenciales.length > 0;
   if (docentes.length === 0 && state.credenciales.length > 0) {
-    tbody.innerHTML = `<tr><td colspan="7" class="py-8 text-center text-sm text-slate-400">Sin resultados para "${esc(filtro)}".</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="7" class="py-8 text-center text-sm text-slate-400">Sin resultados para el filtro actual.</td></tr>`;
     return;
   }
   tbody.innerHTML = docentes
-    .map(
-      (d, i) => `
+    .map((d, i) => {
+      const esNeuro = (d.programa_docente || 'MATEMATICAS') === 'NEUROKIDS';
+      return `
     <tr class="${d.activo ? '' : 'opacity-60'}">
       <td class="td tabular-nums text-xs font-bold text-slate-400">${i + 1}</td>
       <td class="td">
@@ -2237,10 +2274,13 @@ function pintarCredenciales(filtro = '') {
                onerror="this.src='/static/img/icon-192.png'" />
           <div class="min-w-0">
             <p class="truncate font-semibold text-slate-900 dark:text-white">${esc(d.nombre_completo)}</p>
+            <span class="${esNeuro ? 'badge bg-sky-100 text-sky-800 dark:bg-sky-900/50 dark:text-sky-200' : 'badge-neutral'} mt-0.5 text-[10px]">
+              ${esNeuro ? 'Neurokids · Solo QR' : 'Matemáticas'}
+            </span>
           </div>
         </div>
       </td>
-      <td class="td text-xs">${esc(d.especialidad || 'Sin especialidad')}</td>
+      <td class="td text-xs">${esc(d.especialidad || (esNeuro ? 'Coach Neurokids' : 'Sin especialidad'))}</td>
       <td class="td font-mono text-xs font-bold text-emerald-600 dark:text-emerald-400">${esc(d.qr_token)}</td>
       <td class="td whitespace-nowrap text-xs">${d.qr_vigencia ? fechaCorta(d.qr_vigencia) : '—'}</td>
       <td class="td"><span class="${d.activo ? 'badge-puntual' : 'badge-tardanza'}">${d.activo ? 'Activo' : 'Inactivo'}</span></td>
@@ -2249,8 +2289,8 @@ function pintarCredenciales(filtro = '') {
         <a href="/api/docentes/${d.id}/credencial" download="credencial_${esc(d.qr_token)}.png"
            class="btn-soft !px-2 !py-1 text-xs">Descargar</a>
       </td>
-    </tr>`
-    )
+    </tr>`;
+    })
     .join('');
 
   $$('[data-ver-credencial]', tbody).forEach((btn) => {
@@ -2641,6 +2681,10 @@ function enlazarAcciones() {
     'modalModulo',
     'modalAsignacion',
     'modalConfirmarAsistenciaEst',
+    'modalHoraFin',
+    'modalPreevaluacion',
+    'modalRegistrarEvaluacion',
+    'modalAsignarMatricula',
   ];
   todosModales.forEach((id) => {
     const m = document.getElementById(id);

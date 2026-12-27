@@ -227,7 +227,7 @@
             </div>
 
             <h1 class="diploma-title">Diploma de Honor</h1>
-            <div class="merit-ribbon">Orden de Mérito · {{ d.puesto_etiqueta }}</div>
+            <div class="merit-ribbon">{{ d.puesto_etiqueta }} — Cuadro de Mérito</div>
           </div>
 
           <div>
@@ -235,14 +235,17 @@
             <div class="student-name">{{ d.nombre_completo }}</div>
             <p class="body-text">
               Por su destacado desempeño académico al obtener el
-              <strong>{{ d.puesto_etiqueta }}</strong> en el
-              <strong>Programa de Matemáticas</strong> ({{ d.nivel }} · {{ d.grado }}),
+              <strong>{{ d.puesto_etiqueta }}</strong> en la clase
+              <strong>{{ d.modulo_nombre }}</strong>{% if d.horario_texto %} (Horario {{ d.horario_texto }}){% endif %}
+              del <strong>Programa de Matemáticas</strong> ({{ d.nivel }} · {{ d.grado }}),
+              a cargo del docente <strong>Prof. {{ d.docente_nombre }}</strong>,
               al culminar el <strong>{{ ciclo }}</strong> con un promedio final de
               <strong>{{ "%.2f"|format(d.promedio) }}</strong>.
             </p>
             <p class="meta-strip">
               Matrícula: {{ d.numero_matricula }}
               {% if d.modulo_nombre %} · {{ d.modulo_nombre }}{% endif %}
+              {% if d.horario_texto %} · {{ d.horario_texto }}{% endif %}
               · Evaluaciones computadas: {{ d.cantidad_examenes }}
               · Emitido el {{ fecha_emision }}
             </p>
@@ -254,8 +257,8 @@
               <div class="sig-sub">Neurociencias · Sello Institucional</div>
             </div>
             <div>
-              <div class="sig-line">{{ d.docente_nombre }}</div>
-              <div class="sig-sub">Docente / Coordinación Académica</div>
+              <div class="sig-line">Docente: Prof. {{ d.docente_nombre }}</div>
+              <div class="sig-sub">{{ d.modulo_nombre }}{% if d.horario_texto %} · {{ d.horario_texto }}{% endif %}</div>
             </div>
           </div>
         </div>

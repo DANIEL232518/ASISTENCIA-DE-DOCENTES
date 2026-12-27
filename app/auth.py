@@ -15,7 +15,18 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .database import get_db
-from .models import ROL_ADMIN, ROL_DIRECTORA, ROL_DOCENTE, Docente, Usuario
+from .models import (
+    PROGRAMA_NEUROKIDS,
+    ROL_ADMIN,
+    ROL_DIRECTORA,
+    ROL_DOCENTE,
+    Docente,
+    Usuario,
+)
+
+MSG_COACH_SIN_PORTAL = (
+    "Los Coachs de Neurokids no tienen acceso al Portal Docente; solo registran asistencia con su QR."
+)
 
 JWT_SECRET = os.getenv("JWT_SECRET", "clave-secreta-cambiar-en-produccion")
 JWT_ALGO = "HS256"
@@ -151,12 +162,18 @@ async def get_usuario_actual(
     rol = datos.get("rol")
     if rol == ROL_DOCENTE:
         docente = await db.get(Docente, int(datos["sub"]))
-        if (
-            docente is None
-            or not docente.activo
-            or not docente.email
-            or not docente.password_hash
-        ):
+        if docente is None or not docente.activo:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="La cuenta del docente está desactivada o sin acceso.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        if not docente.acceso_portal or docente.programa_docente == PROGRAMA_NEUROKIDS:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=MSG_COACH_SIN_PORTAL,
+            )
+        if not docente.email or not docente.password_hash:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="La cuenta del docente está desactivada o sin acceso.",
@@ -213,6 +230,11 @@ async def requiere_docente(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Esta sección pertenece al Portal del Docente.",
+        )
+    if not usuario.acceso_portal or usuario.programa_docente == PROGRAMA_NEUROKIDS:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=MSG_COACH_SIN_PORTAL,
         )
     return usuario
 

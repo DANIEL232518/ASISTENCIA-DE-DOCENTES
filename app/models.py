@@ -58,6 +58,10 @@ PROGRAMA_MATEMATICAS = "MATEMATICAS"
 PROGRAMA_NEUROKIDS = "NEUROKIDS"
 PROGRAMAS = (PROGRAMA_MATEMATICAS, PROGRAMA_NEUROKIDS)
 
+ESTADO_MAT_MATRICULADO = "MATRICULADO"
+ESTADO_MAT_PREEVALUACION = "PREEVALUACION"
+ESTADOS_MATRICULA = (ESTADO_MAT_MATRICULADO, ESTADO_MAT_PREEVALUACION)
+
 GRADOS_POR_NIVEL: dict[str, tuple[str, ...]] = {
     NIVEL_PRIMARIA: (
         "1° Primaria",
@@ -132,6 +136,10 @@ class Docente(Base):
     email: Mapped[str | None] = mapped_column(String(160), unique=True, index=True, nullable=True)
     password_hash: Mapped[str | None] = mapped_column(String(200), nullable=True)
     rol: Mapped[str] = mapped_column(String(20), nullable=False, default=ROL_DOCENTE)
+    programa_docente: Mapped[str] = mapped_column(
+        String(20), nullable=False, default=PROGRAMA_MATEMATICAS, index=True
+    )
+    acceso_portal: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     # Tarifa que la academia paga a este docente por cada hora de clase.
     # Se usa en el apartado "Pagos" para calcular el descuento por tardanza.
     tarifa_por_hora: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
@@ -173,6 +181,8 @@ class Docente(Base):
 
     @property
     def tiene_acceso(self) -> bool:
+        if not self.acceso_portal or self.programa_docente == PROGRAMA_NEUROKIDS:
+            return False
         return bool(self.email and self.password_hash)
 
     @property
@@ -316,6 +326,7 @@ class Horario(Base):
     hora_inicio: Mapped[time] = mapped_column(Time, nullable=False)
     hora_fin: Mapped[time] = mapped_column(Time, nullable=False)
     requiere_acta_recojo: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    capacidad_maxima: Mapped[int] = mapped_column(Integer, nullable=False, default=20)
     activo: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=datetime.utcnow)
 
@@ -430,6 +441,17 @@ class Estudiante(Base):
     asignacion_id: Mapped[int | None] = mapped_column(
         ForeignKey("asignaciones_docente.id", ondelete="SET NULL"), nullable=True, index=True
     )
+    horario_id: Mapped[int | None] = mapped_column(
+        ForeignKey("horarios.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    estado_matricula: Mapped[str] = mapped_column(
+        String(20), nullable=False, default=ESTADO_MAT_MATRICULADO, index=True
+    )
+    observacion_preevaluacion: Mapped[str | None] = mapped_column(Text, nullable=True)
+    fecha_preevaluacion: Mapped[date | None] = mapped_column(Date, nullable=True)
+    modulo_recomendado_id: Mapped[int | None] = mapped_column(
+        ForeignKey("modulos.id", ondelete="SET NULL"), nullable=True
+    )
     qr_token: Mapped[str] = mapped_column(
         String(40), unique=True, index=True, nullable=False
     )
@@ -447,8 +469,14 @@ class Estudiante(Base):
     asignacion: Mapped[AsignacionDocente | None] = relationship(
         back_populates="estudiantes", lazy="joined"
     )
+    horario: Mapped[Horario | None] = relationship(
+        foreign_keys=[horario_id], lazy="joined"
+    )
     horario_extra: Mapped[Horario | None] = relationship(
         foreign_keys=[horario_extra_id], lazy="joined"
+    )
+    modulo_recomendado: Mapped[Modulo | None] = relationship(
+        foreign_keys=[modulo_recomendado_id], lazy="joined"
     )
     asistencias: Mapped[list["AsistenciaEstudiante"]] = relationship(
         back_populates="estudiante", cascade="all, delete-orphan"
@@ -484,9 +512,19 @@ class Estudiante(Base):
 
     @property
     def horario_texto(self) -> str:
+        if self.horario:
+            return self.horario.rango_texto
         if self.asignacion and self.asignacion.horario:
             return self.asignacion.horario.rango_texto
         return "Sin horario"
+
+    @property
+    def horario_nombre(self) -> str:
+        if self.horario:
+            return self.horario.nombre
+        if self.asignacion and self.asignacion.horario:
+            return self.asignacion.horario.nombre
+        return ""
 
     def __repr__(self) -> str:  # pragma: no cover
         return f"<Estudiante #{self.id} {self.nombre_completo} [{self.qr_token}]>"

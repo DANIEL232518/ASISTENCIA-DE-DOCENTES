@@ -48,6 +48,7 @@ from .auth import (
     COOKIE_NAME,
     DUMMY_PASSWORD_HASH,
     JWT_MINUTOS,
+    MSG_COACH_SIN_PORTAL,
     crear_token,
     es_peticion_segura,
     get_usuario_actual,
@@ -65,6 +66,8 @@ from .models import (
     ESTADO_PUNTUAL,
     ESTADO_TARDANZA,
     MAX_DOCENTES_ACTIVOS,
+    PROGRAMA_MATEMATICAS,
+    PROGRAMA_NEUROKIDS,
     ROL_ADMIN,
     ROL_DIRECTORA,
     ROL_DOCENTE,
@@ -317,6 +320,30 @@ async def arrancar() -> None:
             "CREATE INDEX IF NOT EXISTS ix_observaciones_est_fecha "
             "ON observaciones_estudiantes (estudiante_id, fecha DESC)",
             "CREATE INDEX IF NOT EXISTS ix_eventos_fecha_activo ON eventos (fecha, activo)",
+            "ALTER TABLE docentes "
+            "ADD COLUMN IF NOT EXISTS programa_docente VARCHAR(20) NOT NULL DEFAULT 'MATEMATICAS'",
+            "ALTER TABLE docentes "
+            "ADD COLUMN IF NOT EXISTS acceso_portal BOOLEAN NOT NULL DEFAULT TRUE",
+            "CREATE INDEX IF NOT EXISTS ix_docentes_programa ON docentes (programa_docente)",
+            "ALTER TABLE horarios "
+            "ADD COLUMN IF NOT EXISTS capacidad_maxima INTEGER NOT NULL DEFAULT 20",
+            "ALTER TABLE estudiantes "
+            "ADD COLUMN IF NOT EXISTS horario_id INTEGER "
+            "REFERENCES horarios(id) ON DELETE SET NULL",
+            "CREATE INDEX IF NOT EXISTS ix_estudiantes_horario_id ON estudiantes (horario_id)",
+            "ALTER TABLE estudiantes "
+            "ADD COLUMN IF NOT EXISTS estado_matricula VARCHAR(20) NOT NULL DEFAULT 'MATRICULADO'",
+            "CREATE INDEX IF NOT EXISTS ix_estudiantes_estado_mat ON estudiantes (estado_matricula)",
+            "ALTER TABLE estudiantes "
+            "ADD COLUMN IF NOT EXISTS observacion_preevaluacion TEXT NULL",
+            "ALTER TABLE estudiantes "
+            "ADD COLUMN IF NOT EXISTS fecha_preevaluacion DATE NULL",
+            "ALTER TABLE estudiantes "
+            "ADD COLUMN IF NOT EXISTS modulo_recomendado_id INTEGER "
+            "REFERENCES modulos(id) ON DELETE SET NULL",
+            "UPDATE estudiantes e SET horario_id = a.horario_id "
+            "FROM asignaciones_docente a "
+            "WHERE e.asignacion_id = a.id AND e.horario_id IS NULL",
         )
         tenia_acta_col = True
         try:
@@ -391,6 +418,10 @@ async def login(
         sujeto = await db.scalar(
             select(Docente).where(func.lower(Docente.email) == email)
         )
+    if isinstance(sujeto, Docente) and (
+        not sujeto.acceso_portal or sujeto.programa_docente == PROGRAMA_NEUROKIDS
+    ):
+        raise HTTPException(status_code=403, detail=MSG_COACH_SIN_PORTAL)
     hash_objetivo = (sujeto.password_hash if (sujeto and sujeto.password_hash) else DUMMY_PASSWORD_HASH)
     clave_ok = await run_in_threadpool(verify_password, datos.password, hash_objetivo)
     if sujeto is None or not sujeto.password_hash or not clave_ok:
@@ -508,6 +539,7 @@ def _docente_out(d: Docente) -> dict:
 @app.get("/api/docentes", response_model=list[schemas.DocenteOut], tags=["docentes"])
 async def listar_docentes(
     incluir_inactivos: bool = Query(False),
+    programa: Optional[str] = Query(None),
     q: str = Query("", max_length=80),
     db: AsyncSession = Depends(get_db),
     _u: Usuario = Depends(requiere_direccion_o_admin),
@@ -515,6 +547,8 @@ async def listar_docentes(
     stmt = select(Docente)
     if not incluir_inactivos:
         stmt = stmt.where(Docente.activo.is_(True))
+    if programa:
+        stmt = stmt.where(Docente.programa_docente == programa.strip().upper())
     if q:
         patron = f"%{q.lower()}%"
         stmt = stmt.where(
@@ -598,12 +632,20 @@ async def crear_docente(
             ),
         )
 
-    email_norm = datos.email.lower().strip() if datos.email else None
-    if email_norm:
-        if not await _email_disponible(db, email_norm):
-            raise HTTPException(status_code=409, detail="Ese email ya está registrado en el sistema.")
-    if datos.password and not email_norm:
-        raise HTTPException(status_code=400, detail="Para asignar contraseña debes indicar un correo electrónico.")
+    programa_doc = datos.programa_docente or PROGRAMA_MATEMATICAS
+    if programa_doc == PROGRAMA_NEUROKIDS:
+        acceso_portal = False
+        email_norm = None
+        pw_hash = None
+    else:
+        acceso_portal = bool(datos.acceso_portal)
+        email_norm = datos.email.lower().strip() if datos.email else None
+        if email_norm:
+            if not await _email_disponible(db, email_norm):
+                raise HTTPException(status_code=409, detail="Ese email ya está registrado en el sistema.")
+        if datos.password and not email_norm:
+            raise HTTPException(status_code=400, detail="Para asignar contraseña debes indicar un correo electrónico.")
+        pw_hash = (await run_in_threadpool(hash_password, datos.password)) if datos.password else None
 
     # Token único (reintenta ante la remota posibilidad de colisión)
     token = utils_qr.nuevo_qr_token()
@@ -621,8 +663,10 @@ async def crear_docente(
         qr_vigencia=utils_qr.vigencia_qr(),
         activo=datos.activo,
         tarifa_por_hora=datos.tarifa_por_hora,
+        programa_docente=programa_doc,
+        acceso_portal=acceso_portal,
         email=email_norm,
-        password_hash=(await run_in_threadpool(hash_password, datos.password)) if datos.password else None,
+        password_hash=pw_hash,
         rol=ROL_DOCENTE,
         foto_path="",
         credencial_path="",
@@ -684,21 +728,29 @@ async def editar_docente(
         cambios.pop("tarifa_por_hora")
 
     password_nueva = cambios.pop("password", None)
-    if "email" in cambios:
-        nuevo_email = cambios["email"].lower().strip() if cambios["email"] else None
-        if nuevo_email:
-            if not await _email_disponible(db, nuevo_email, ignorar_docente_id=docente.id):
-                raise HTTPException(status_code=409, detail="Ese email ya está registrado en el sistema.")
-        cambios["email"] = nuevo_email
+    prog_objetivo = cambios.get("programa_docente", docente.programa_docente or PROGRAMA_MATEMATICAS)
 
-    if password_nueva:
-        email_final = cambios.get("email", docente.email)
-        if not email_final:
-            raise HTTPException(
-                status_code=400,
-                detail="Asigna un correo electrónico al docente antes de definir su contraseña.",
-            )
-        docente.password_hash = await run_in_threadpool(hash_password, password_nueva)
+    if prog_objetivo == PROGRAMA_NEUROKIDS:
+        cambios["programa_docente"] = PROGRAMA_NEUROKIDS
+        cambios["acceso_portal"] = False
+        cambios["email"] = None
+        docente.password_hash = None
+    else:
+        if "email" in cambios:
+            nuevo_email = cambios["email"].lower().strip() if cambios["email"] else None
+            if nuevo_email:
+                if not await _email_disponible(db, nuevo_email, ignorar_docente_id=docente.id):
+                    raise HTTPException(status_code=409, detail="Ese email ya está registrado en el sistema.")
+            cambios["email"] = nuevo_email
+
+        if password_nueva:
+            email_final = cambios.get("email", docente.email)
+            if not email_final:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Asigna un correo electrónico al docente antes de definir su contraseña.",
+                )
+            docente.password_hash = await run_in_threadpool(hash_password, password_nueva)
 
     for campo, valor in cambios.items():
         setattr(docente, campo, valor)
